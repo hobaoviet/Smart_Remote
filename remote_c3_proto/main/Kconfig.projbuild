@@ -1,0 +1,12 @@
+menu "SmartRemote-V2 Configuration"
+
+    config REMOTE_USE_MOCK_SERVICES
+        bool "Use Mock Services (Phase 1 UI & Keypad bring-up)"
+        default y
+        help
+            Enable pure-mock implementations of IR, BLE, Buzzer, Battery,
+            and Settings persistence in main/services/services_mock.c so the
+            complete 18-screen UI and 3x3 matrix keypad can be verified
+            before integrating real RMT/NimBLE/NVS drivers in Phases 2-4.
+
+endmenu

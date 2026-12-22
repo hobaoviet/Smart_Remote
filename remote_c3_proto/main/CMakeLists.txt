@@ -1,15 +1,20 @@
+set(PHASE1_SRCS
+    "main.c"
+    "input/keypad_matrix.c"
+    "ui/display_sh1106.c"
+    "ui/ui_gfx.c"
+    "ui/ui_manager.c"
+)
+
+if(CONFIG_REMOTE_USE_MOCK_SERVICES)
+    list(APPEND PHASE1_SRCS "services/services_mock.c")
+endif()
+
 idf_component_register(
-    SRCS
-        "main.c"
-        "input_2btn.c"
-        "ui_lvgl.c"
-        "ble_client.c"
-        "ir_rmt_stub.c"
+    SRCS ${PHASE1_SRCS}
     INCLUDE_DIRS "."
     REQUIRES
         nvs_flash
-        bt
-        driver
         esp_driver_i2c
         esp_driver_gpio
         esp_lcd
