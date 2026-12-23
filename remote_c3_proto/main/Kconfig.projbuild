@@ -1,12 +1,17 @@
 menu "SmartRemote-V2 Configuration"
 
     config REMOTE_USE_MOCK_SERVICES
-        bool "Use Mock Services (Phase 1 UI & Keypad bring-up)"
+        bool "Use Mock Services for IR/AC/Battery/Settings (Phase 1)"
         default y
         help
-            Enable pure-mock implementations of IR, BLE, Buzzer, Battery,
-            and Settings persistence in main/services/services_mock.c so the
-            complete 18-screen UI and 3x3 matrix keypad can be verified
-            before integrating real RMT/NimBLE/NVS drivers in Phases 2-4.
+            Enable mock implementations of IR, AC, Battery, and Settings in
+            main/services/services_mock.c.
+
+    config REMOTE_ENABLE_BLE_REAL
+        bool "Enable real NimBLE Central client for Smart-Air-S3 (Phase 4)"
+        default y
+        help
+            Replace mock BLE and Smart-Air relay/telemetry services with real
+            NimBLE GATT Client in main/services/ble_service.c.
 
 endmenu

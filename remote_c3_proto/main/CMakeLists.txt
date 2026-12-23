@@ -10,11 +10,16 @@ if(CONFIG_REMOTE_USE_MOCK_SERVICES)
     list(APPEND PHASE1_SRCS "services/services_mock.c")
 endif()
 
+if(CONFIG_REMOTE_ENABLE_BLE_REAL)
+    list(APPEND PHASE1_SRCS "services/ble_service.c")
+endif()
+
 idf_component_register(
     SRCS ${PHASE1_SRCS}
     INCLUDE_DIRS "."
     REQUIRES
         nvs_flash
+        bt
         esp_driver_i2c
         esp_driver_gpio
         esp_lcd

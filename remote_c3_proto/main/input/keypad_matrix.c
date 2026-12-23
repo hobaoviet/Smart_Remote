@@ -17,6 +17,13 @@
 #define DEBOUNCE_SAMPLES    ((DEBOUNCE_MS + SCAN_PERIOD_MS - 1) / SCAN_PERIOD_MS)
 #define LONG_PRESS_SAMPLES  (LONG_PRESS_MS / SCAN_PERIOD_MS)
 
+static volatile bool s_ok_long_press = false;
+
+void keypad_set_ok_long_press(bool enable)
+{
+    s_ok_long_press = enable;
+}
+
 static const gpio_num_t k_row_gpios[MATRIX_ROW_COUNT] = {
     MATRIX_ROW_1_GPIO,
     MATRIX_ROW_2_GPIO,
@@ -90,6 +97,7 @@ static void task_input(void *arg)
     key_id_t last_raw = KEY_NONE;
     uint16_t deb_cnt = DEBOUNCE_SAMPLES;
     uint16_t hold_cnt = 0;
+    bool press_fired = false;
     bool long_fired = false;
 
     while (1) {
@@ -109,18 +117,25 @@ static void task_input(void *arg)
             stable_key = raw;
 
             if (prev != KEY_NONE && stable_key == KEY_NONE) {
-                /* Key released: emit GEST_SHORT only if GEST_LONG did not fire */
-                if (!long_fired) {
+                /* Key released: emit GEST_SHORT only if deferred for long-press detection */
+                if (!press_fired && !long_fired) {
                     post_key(prev, GEST_SHORT);
                 }
                 hold_cnt = 0;
+                press_fired = false;
                 long_fired = false;
             } else if (stable_key != KEY_NONE) {
-                /* New key pressed */
+                /* New key pressed: fire immediately on press unless long-press is active */
                 hold_cnt = 0;
                 long_fired = false;
+                if (stable_key == KEY_OK && s_ok_long_press) {
+                    press_fired = false;
+                } else {
+                    press_fired = true;
+                    post_key(stable_key, GEST_SHORT);
+                }
             }
-        } else if (stable_key != KEY_NONE && !long_fired) {
+        } else if (stable_key != KEY_NONE && !press_fired && !long_fired) {
             hold_cnt++;
             if (hold_cnt >= LONG_PRESS_SAMPLES) {
                 long_fired = true;
