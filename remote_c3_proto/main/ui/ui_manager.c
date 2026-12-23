@@ -13,6 +13,7 @@
 #include "app_types.h"
 #include "app_events.h"
 #include "app_services.h"
+#include "input/keypad_matrix.h"
 #include "ui/display_sh1106.h"
 #include "ui/ui_gfx.h"
 #include "ui/logo_ute.h"
@@ -209,6 +210,7 @@ static void goto_screen(screen_id_t next)
         return;
     }
     s_screen = next;
+    keypad_set_ok_long_press(s_screen == SCR_CONFIRM);
     if (k_screens[s_screen].on_enter != NULL) {
         k_screens[s_screen].on_enter();
     }
@@ -313,8 +315,12 @@ static void air_on_key(key_id_t key, key_gesture_t gest)
         svc_buzzer_beep(BEEP_KEY);
     } else if (key == KEY_OK) {
         if (s_air_sel < 3) {
-            svc_air_set_relay((uint8_t)s_air_sel, !st.relay[s_air_sel]);
-            svc_buzzer_beep(BEEP_OK);
+            if (svc_air_set_relay((uint8_t)s_air_sel, !st.relay[s_air_sel])) {
+                svc_buzzer_beep(BEEP_OK);
+            } else {
+                svc_buzzer_beep(BEEP_ERR);
+                show_toast("[!] Chua noi BLE");
+            }
         } else if (s_air_sel == 3) {
             svc_buzzer_beep(BEEP_OK);
             goto_screen(SCR_AIR_SENSOR);
@@ -324,13 +330,21 @@ static void air_on_key(key_id_t key, key_gesture_t gest)
         }
     } else if (key == KEY_PWR) {
         bool any_on = st.relay[0] || st.relay[1] || st.relay[2];
-        svc_air_set_all_relays(!any_on);
-        svc_buzzer_beep(BEEP_OK);
-        show_toast(!any_on ? "Bat ca 3 relay" : "Tat ca 3 relay");
+        if (svc_air_set_all_relays(!any_on)) {
+            svc_buzzer_beep(BEEP_OK);
+            show_toast(!any_on ? "Bat ca 3 relay" : "Tat ca 3 relay");
+        } else {
+            svc_buzzer_beep(BEEP_ERR);
+            show_toast("[!] Chua noi BLE");
+        }
     } else if (key == KEY_REPEAT) {
-        svc_air_request_sync();
-        svc_buzzer_beep(BEEP_OK);
-        show_toast("Da dong bo Air");
+        if (svc_air_request_sync()) {
+            svc_buzzer_beep(BEEP_OK);
+            show_toast("Da dong bo Air");
+        } else {
+            svc_buzzer_beep(BEEP_ERR);
+            show_toast("[!] Chua noi BLE");
+        }
     } else if (key == KEY_BACK) {
         svc_buzzer_beep(BEEP_KEY);
         goto_screen(SCR_MENU);
@@ -366,9 +380,13 @@ static void air_sensor_on_key(key_id_t key, key_gesture_t gest)
 {
     (void)gest;
     if (key == KEY_REPEAT) {
-        svc_air_request_sync();
-        svc_buzzer_beep(BEEP_OK);
-        show_toast("Da cap nhat");
+        if (svc_air_request_sync()) {
+            svc_buzzer_beep(BEEP_OK);
+            show_toast("Da cap nhat");
+        } else {
+            svc_buzzer_beep(BEEP_ERR);
+            show_toast("[!] Chua noi BLE");
+        }
     } else if (key == KEY_BACK) {
         svc_buzzer_beep(BEEP_KEY);
         goto_screen(SCR_SMART_AIR);
@@ -1294,7 +1312,7 @@ static void ble_list_on_key(key_id_t key, key_gesture_t gest)
                 show_toast("Da ngat ket noi");
             } else if (svc_ble_connect(idx)) {
                 svc_buzzer_beep(BEEP_OK);
-                show_toast("Da ket noi BLE");
+                show_toast(svc_ble_is_connected() ? "Da ket noi BLE" : "Dang ket noi...");
             } else {
                 svc_buzzer_beep(BEEP_ERR);
                 show_toast("[!] Dang phat trien");
@@ -1310,6 +1328,8 @@ static void ble_list_on_event(const app_event_t *evt)
 {
     if (evt->type == EVT_BLE_SCAN_DONE) {
         show_toast("Quet BLE xong");
+    } else if (evt->type == EVT_BLE_STATE) {
+        show_toast(evt->data.ble.connected ? "Da ket noi BLE" : "Mat ket noi BLE");
     }
 }
 

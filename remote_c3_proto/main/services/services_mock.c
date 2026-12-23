@@ -15,6 +15,9 @@
 #include "app_types.h"
 #include "app_events.h"
 #include "app_services.h"
+#if CONFIG_REMOTE_ENABLE_BLE_REAL
+#include "services/ble_service.h"
+#endif
 
 #define TAG "SVC_MOCK"
 
@@ -23,6 +26,7 @@ static app_settings_t s_settings = {
     .screen_timeout = SCR_TO_30S,
 };
 
+#if !CONFIG_REMOTE_ENABLE_BLE_REAL
 static air_state_t s_air = {
     .relay = { false, false, false },
     .temp_c = 27.4f,
@@ -39,6 +43,8 @@ static ble_dev_t s_ble_devs[MAX_BLE_DEVICES] = {
 static uint8_t s_ble_count = 2;
 static bool s_ble_scanning = false;
 static int8_t s_ble_conn_idx = -1;
+static esp_timer_handle_t s_ble_scan_timer = NULL;
+#endif
 
 static ac_state_t s_ac_state = {
     .power_on = true,
@@ -55,7 +61,6 @@ static uint8_t s_cap_dev = 0;
 static uint8_t s_cap_slot = 0;
 
 static esp_timer_handle_t s_tick_timer = NULL;
-static esp_timer_handle_t s_ble_scan_timer = NULL;
 static esp_timer_handle_t s_ir_cap_timer = NULL;
 static esp_timer_handle_t s_ir_tx_timer = NULL;
 static esp_timer_handle_t s_bz_timer = NULL;
@@ -176,6 +181,7 @@ static void tick_timer_cb(void *arg)
     app_post_event(&evt);
 }
 
+#if !CONFIG_REMOTE_ENABLE_BLE_REAL
 static void ble_scan_timer_cb(void *arg)
 {
     (void)arg;
@@ -187,6 +193,7 @@ static void ble_scan_timer_cb(void *arg)
     };
     app_post_event(&evt);
 }
+#endif
 
 static void ir_tx_timer_cb(void *arg)
 {
@@ -232,11 +239,15 @@ void svc_init(void)
     ESP_ERROR_CHECK(esp_timer_create(&tick_args, &s_tick_timer));
     ESP_ERROR_CHECK(esp_timer_start_periodic(s_tick_timer, 1000 * 1000));
 
+#if !CONFIG_REMOTE_ENABLE_BLE_REAL
     const esp_timer_create_args_t scan_args = {
         .callback = ble_scan_timer_cb,
         .name = "mock_ble_scan",
     };
     ESP_ERROR_CHECK(esp_timer_create(&scan_args, &s_ble_scan_timer));
+#else
+    ble_service_init();
+#endif
 
     const esp_timer_create_args_t cap_args = {
         .callback = ir_cap_timer_cb,
@@ -292,7 +303,8 @@ int8_t svc_battery_get_pct(void)
     return -1; /* Not attached in Phase 1 -> UI shows --% */
 }
 
-/* ================= BLE ================= */
+/* ================= BLE & Smart-Air (Mock only when real BLE disabled) ================= */
+#if !CONFIG_REMOTE_ENABLE_BLE_REAL
 bool svc_ble_is_connected(void)
 {
     return (s_ble_conn_idx >= 0 && s_ble_conn_idx < s_ble_count);
@@ -426,6 +438,7 @@ void svc_air_get_state(air_state_t *out)
         *out = s_air;
     }
 }
+#endif /* !CONFIG_REMOTE_ENABLE_BLE_REAL */
 
 /* ================= IR Devices & Learning ================= */
 uint8_t svc_ir_get_dev_count(void)

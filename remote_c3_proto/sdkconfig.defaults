@@ -16,8 +16,9 @@ CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
 CONFIG_BT_NIMBLE_GATT_SERVER=y
 CONFIG_BT_NIMBLE_ROLE_BROADCASTER=n
 
-# SmartRemote-V2 Phase 1 Mock Services
+# SmartRemote-V2 Phase 1 Mock (IR/AC/Settings) + Phase 4 Real BLE Smart-Air
 CONFIG_REMOTE_USE_MOCK_SERVICES=y
+CONFIG_REMOTE_ENABLE_BLE_REAL=y
 
 # LVGL v8.4 lightweight monochrome 128x64 config (retained per user choice)
 CONFIG_LV_COLOR_DEPTH_1=y
