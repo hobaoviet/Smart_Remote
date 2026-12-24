@@ -26,6 +26,11 @@
 #include "app_services.h"
 #include "services/nvs_store.h"
 #include "services/ir_service.h"
+#if CONFIG_REMOTE_ENABLE_IR_AC_REAL
+#include "services/ir_ac_encoder.h"
+_Static_assert(sizeof(rmt_symbol_word_t) == sizeof(ir_sym_word_t),
+               "ir_sym_word_t must match rmt_symbol_word_t size");
+#endif
 
 #define TAG                     "IR_SVC"
 
@@ -45,6 +50,9 @@ typedef enum {
     IR_CMD_SEND_WAVE = 0,
     IR_CMD_START_CAPTURE,
     IR_CMD_CANCEL_CAPTURE,
+#if CONFIG_REMOTE_ENABLE_IR_AC_REAL
+    IR_CMD_SEND_AC,
+#endif
 } ir_cmd_type_t;
 
 typedef struct {
@@ -52,12 +60,25 @@ typedef struct {
     uint8_t dev_idx;
     uint8_t slot_idx;
     uint16_t wave_id;
+#if CONFIG_REMOTE_ENABLE_IR_AC_REAL
+    ac_state_t ac;
+#endif
 } ir_cmd_t;
 
 /* Metadata mirror (guarded by s_meta_mutex for mutations; persisted in NVS) */
 static ir_dev_t s_ir_devs[MAX_IR_DEVICES];
 static uint16_t s_wave_ids[MAX_IR_DEVICES][MAX_IR_SLOTS_PER_DEV];
 static uint16_t s_next_wave_id = 1;
+#if CONFIG_REMOTE_ENABLE_IR_AC_REAL
+static ac_state_t s_ac_state = {
+    .power_on = true,
+    .temp_c = 25,
+    .mode = AC_MODE_COOL,
+    .fan = AC_FAN_AUTO,
+    .swing_on = true,
+    .proto = "DAIKIN",
+};
+#endif
 static SemaphoreHandle_t s_meta_mutex = NULL;
 
 /* Exclusive RMT v5 resources owned ONLY by task_ir */
@@ -195,7 +216,8 @@ static void handle_send_wave(uint8_t dev_idx, uint8_t slot_idx, uint16_t wave_id
     err = rmt_transmit(s_tx_chan, s_copy_encoder, s_ir_buf,
                        (size_t)count * sizeof(rmt_symbol_word_t), &tx_cfg);
     if (err == ESP_OK) {
-        err = rmt_tx_wait_all_done(s_tx_chan, pdMS_TO_TICKS(1000));
+        /* Note: rmt_tx_wait_all_done() takes milliseconds directly, NOT ticks */
+        err = rmt_tx_wait_all_done(s_tx_chan, 1000);
     }
     s_last_tx_done_us = esp_timer_get_time();
 
@@ -212,6 +234,55 @@ static void handle_send_wave(uint8_t dev_idx, uint8_t slot_idx, uint16_t wave_id
     };
     app_post_event(&evt);
 }
+
+#if CONFIG_REMOTE_ENABLE_IR_AC_REAL
+static void handle_send_ac(const ac_state_t *ac)
+{
+    /* Ensure RX is disabled during TX to prevent self-echo */
+    stop_rx_capture_locked();
+
+    size_t count = ir_ac_encode(ac, (ir_sym_word_t *)s_ir_buf, IR_BUF_MAX_SYMBOLS);
+    if (count == 0 || count > IR_BUF_MAX_SYMBOLS) {
+        ESP_LOGE(TAG, "AC encode failed for proto='%s' (count=%u)",
+                 ac->proto, (unsigned)count);
+        app_event_t evt = { .type = EVT_IR_TX_DONE, .data.ir_tx.ok = false };
+        app_post_event(&evt);
+        return;
+    }
+
+    /* Enforce final symbol terminates LOW (LED off) */
+    s_ir_buf[count - 1].level1 = 0;
+    s_ir_buf[count - 1].duration1 = 0;
+
+    rmt_transmit_config_t tx_cfg = {
+        .loop_count = 0,
+        .flags.eot_level = 0,
+    };
+
+    esp_err_t err = rmt_transmit(s_tx_chan, s_copy_encoder, s_ir_buf,
+                                 count * sizeof(rmt_symbol_word_t), &tx_cfg);
+    if (err == ESP_OK) {
+        /* Note: rmt_tx_wait_all_done() takes milliseconds directly, NOT ticks */
+        err = rmt_tx_wait_all_done(s_tx_chan, 1500);
+    }
+    s_last_tx_done_us = esp_timer_get_time();
+
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "AC IR TX OK [%s]: pwr=%d %uC mode=%d fan=%d swing=%d (%u syms)",
+                 ac->proto, ac->power_on, (unsigned)ac->temp_c,
+                 (int)ac->mode, (int)ac->fan, ac->swing_on, (unsigned)count);
+        log_first_symbols(s_ir_buf, count);
+    } else {
+        ESP_LOGE(TAG, "AC IR TX failed [%s]: %s", ac->proto, esp_err_to_name(err));
+    }
+
+    app_event_t evt = {
+        .type = EVT_IR_TX_DONE,
+        .data.ir_tx.ok = (err == ESP_OK),
+    };
+    app_post_event(&evt);
+}
+#endif
 
 static void handle_rx_frame(const rmt_rx_done_event_data_t *rx_evt)
 {
@@ -328,6 +399,11 @@ static void task_ir(void *arg)
                         ESP_LOGI(TAG, "IR capture cancelled");
                     }
                     break;
+#if CONFIG_REMOTE_ENABLE_IR_AC_REAL
+                case IR_CMD_SEND_AC:
+                    handle_send_ac(&cmd.ac);
+                    break;
+#endif
                 }
             }
         } else if (active == s_rx_queue) {
@@ -353,6 +429,12 @@ void ir_service_init(void)
     configASSERT(s_meta_mutex != NULL);
 
     nvs_store_load_ir_meta(s_ir_devs, s_wave_ids, &s_next_wave_id);
+#if CONFIG_REMOTE_ENABLE_IR_AC_REAL
+    nvs_store_load_ac_state(&s_ac_state);
+    if (ir_ac_proto_find(s_ac_state.proto) < 0) {
+        strlcpy(s_ac_state.proto, ir_ac_proto_name(0), sizeof(s_ac_state.proto));
+    }
+#endif
 
     /* Force IR_TX LOW immediately before RMT init so S8050 stays OFF at boot */
     gpio_config_t tx_idle_cfg = {
@@ -705,5 +787,77 @@ bool svc_ir_clear_device(uint8_t dev_idx)
              (unsigned)erase_cnt, s_ir_devs[dev_idx].short_name);
     return true;
 }
+
+#if CONFIG_REMOTE_ENABLE_IR_AC_REAL
+void svc_ir_get_ac_state(ac_state_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_meta_mutex, portMAX_DELAY);
+    *out = s_ac_state;
+    xSemaphoreGive(s_meta_mutex);
+}
+
+void svc_ir_set_ac_state(const ac_state_t *st)
+{
+    if (st == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_meta_mutex, portMAX_DELAY);
+    s_ac_state = *st;
+    s_ac_state.proto[sizeof(s_ac_state.proto) - 1] = '\0';
+    ac_state_t snap = s_ac_state;
+    xSemaphoreGive(s_meta_mutex);
+
+    nvs_store_save_ac_state_deferred(&snap);
+}
+
+bool svc_ir_send_ac_state(const ac_state_t *st)
+{
+    if (st == NULL || s_cmd_queue == NULL) {
+        return false;
+    }
+    xSemaphoreTake(s_meta_mutex, portMAX_DELAY);
+    s_ac_state = *st;
+    s_ac_state.proto[sizeof(s_ac_state.proto) - 1] = '\0';
+    if (ir_ac_proto_find(s_ac_state.proto) < 0) {
+        strlcpy(s_ac_state.proto, ir_ac_proto_name(0), sizeof(s_ac_state.proto));
+    }
+    ac_state_t snap = s_ac_state;
+    xSemaphoreGive(s_meta_mutex);
+
+    nvs_store_save_ac_state_deferred(&snap);
+
+    ir_cmd_t cmd = {
+        .type = IR_CMD_SEND_AC,
+        .ac = snap,
+    };
+    return (xQueueSend(s_cmd_queue, &cmd, 0) == pdTRUE);
+}
+
+void svc_ir_cycle_ac_proto(int8_t delta)
+{
+    uint8_t n = ir_ac_proto_count();
+    if (n == 0) {
+        return;
+    }
+    xSemaphoreTake(s_meta_mutex, portMAX_DELAY);
+    int cur = ir_ac_proto_find(s_ac_state.proto);
+    if (cur < 0) {
+        cur = 0;
+    }
+    int next = (cur + (int)delta) % (int)n;
+    if (next < 0) {
+        next += (int)n;
+    }
+    strlcpy(s_ac_state.proto, ir_ac_proto_name((uint8_t)next), sizeof(s_ac_state.proto));
+    ac_state_t snap = s_ac_state;
+    xSemaphoreGive(s_meta_mutex);
+
+    nvs_store_save_ac_state_deferred(&snap);
+    ESP_LOGI(TAG, "AC brand switched -> %s", snap.proto);
+}
+#endif /* CONFIG_REMOTE_ENABLE_IR_AC_REAL */
 
 #endif /* CONFIG_REMOTE_ENABLE_IR_NVS_REAL */

@@ -496,8 +496,14 @@ static void ir_dev_on_key(key_id_t key, key_gesture_t gest)
 {
     (void)gest;
     const ir_dev_t *d = svc_ir_get_dev(s_cur_dev);
-    if (key == KEY_UP || key == KEY_DOWN) {
-        s_ir_dev_sel = 1 - s_ir_dev_sel;
+    const bool is_ac = (d != NULL && d->kind == IR_DEV_AC);
+    const int item_cnt = is_ac ? 3 : 2;
+
+    if (key == KEY_UP) {
+        s_ir_dev_sel = (s_ir_dev_sel + item_cnt - 1) % item_cnt;
+        svc_buzzer_beep(BEEP_KEY);
+    } else if (key == KEY_DOWN) {
+        s_ir_dev_sel = (s_ir_dev_sel + 1) % item_cnt;
         svc_buzzer_beep(BEEP_KEY);
     } else if (key == KEY_OK) {
         svc_buzzer_beep(BEEP_OK);
@@ -505,13 +511,16 @@ static void ir_dev_on_key(key_id_t key, key_gesture_t gest)
             s_learn_sel = 0;
             s_learn_top = 0;
             goto_screen(SCR_IR_LEARN_LIST);
-        } else if (d != NULL && d->kind == IR_DEV_AC) {
+        } else if (is_ac && s_ir_dev_sel == 1) {
             s_ac_mode_on = false;
             goto_screen(SCR_AC_CTRL);
         } else {
+            /* Normal device item 1, or AC device item 2 ("3. Nut tu hoc") */
             s_ctrl_sel = 0;
             s_ctrl_top = 0;
             s_ctrl_mode_on = false;
+            s_last_tx_label[0] = '\0';
+            s_last_tx_key = KEY_NONE;
             goto_screen(SCR_IR_CTRL);
         }
     } else if (key == KEY_BACK) {
@@ -523,12 +532,19 @@ static void ir_dev_on_key(key_id_t key, key_gesture_t gest)
 static void ir_dev_render(void)
 {
     const ir_dev_t *d = svc_ir_get_dev(s_cur_dev);
+    const bool is_ac = (d != NULL && d->kind == IR_DEV_AC);
     char tag[8];
     snprintf(tag, sizeof(tag), "%u/%u", (unsigned)svc_ir_count_learned(s_cur_dev), MAX_BINDABLE_KEYS);
     gfx_draw_ir_topbar(d ? d->name : "IR", tag, false, is_tx_flashing());
 
-    draw_list_row(18, 15, "1. Learn", NULL, s_ir_dev_sel == 0, false);
-    draw_list_row(37, 15, "2. Dieu khien", NULL, s_ir_dev_sel == 1, false);
+    if (is_ac) {
+        draw_list_row(14, 14, "1. Learn", NULL, s_ir_dev_sel == 0, false);
+        draw_list_row(30, 14, "2. Dieu khien AC", NULL, s_ir_dev_sel == 1, false);
+        draw_list_row(46, 14, "3. Nut tu hoc", NULL, s_ir_dev_sel == 2, false);
+    } else {
+        draw_list_row(18, 15, "1. Learn", NULL, s_ir_dev_sel == 0, false);
+        draw_list_row(37, 15, "2. Dieu khien", NULL, s_ir_dev_sel == 1, false);
+    }
 }
 
 /* ================= 8. SCR_IR_LEARN_LIST ================= */
@@ -1024,6 +1040,10 @@ static void ir_ctrl_on_key(key_id_t key, key_gesture_t gest)
         /* MODE:OFF — list scroll with UP/DOWN, send with OK only */
         int total = d ? d->slot_count : 0;
         if (total == 0) {
+            if (key == KEY_OK) {
+                svc_buzzer_beep(BEEP_ERR);
+                show_toast("[!] Chua co nut nao");
+            }
             return;
         }
         if (key == KEY_UP) {
@@ -1061,18 +1081,22 @@ static void ir_ctrl_render(void)
 
     if (!s_ctrl_mode_on) {
         int total = d ? d->slot_count : 0;
-        for (int r = 0; r < 4; r++) {
-            int idx = s_ctrl_top + r;
-            if (idx >= total) {
-                break;
+        if (total == 0) {
+            gfx_draw_str_center(GFX_WIDTH / 2, 32, "Chua co nut tu hoc", true);
+        } else {
+            for (int r = 0; r < 4; r++) {
+                int idx = s_ctrl_top + r;
+                if (idx >= total) {
+                    break;
+                }
+                const ir_slot_t *s = &d->slots[idx];
+                char right[10];
+                snprintf(right, sizeof(right), "%s %c",
+                         key_name(s->bound_key), s->learned ? '*' : 'o');
+                draw_list_row(12 + r * 13, 12, s->label, right, idx == s_ctrl_sel, total > 4);
             }
-            const ir_slot_t *s = &d->slots[idx];
-            char right[10];
-            snprintf(right, sizeof(right), "%s %c",
-                     key_name(s->bound_key), s->learned ? '*' : 'o');
-            draw_list_row(12 + r * 13, 12, s->label, right, idx == s_ctrl_sel, total > 4);
+            gfx_draw_scrollbar(12, 52, total, 4, s_ctrl_top);
         }
-        gfx_draw_scrollbar(12, 52, total, 4, s_ctrl_top);
     } else {
         /* 3x3 physical key map grid (4-5 char labels) */
         static const key_id_t grid_keys[3][3] = {
@@ -1118,7 +1142,15 @@ static void ir_ctrl_render(void)
 static void ac_ctrl_on_key(key_id_t key, key_gesture_t gest)
 {
     (void)gest;
-    if (key == KEY_OK) {
+    if (key == KEY_LEFT || key == KEY_RIGHT) {
+        svc_ir_cycle_ac_proto((key == KEY_RIGHT) ? 1 : -1);
+        svc_buzzer_beep(BEEP_KEY);
+        ac_state_t ac;
+        svc_ir_get_ac_state(&ac);
+        char msg[26];
+        snprintf(msg, sizeof(msg), "Hang AC: %s", ac.proto);
+        show_toast(msg);
+    } else if (key == KEY_OK) {
         svc_buzzer_beep(BEEP_OK);
         s_ac_key_sel = 0;
         s_ac_key_top = 0;
@@ -1143,7 +1175,7 @@ static void ac_ctrl_render(void)
     snprintf(line, sizeof(line), "Swing:%s | Gio:%s",
              ac.swing_on ? "ON " : "OFF", k_ac_fans[ac.fan]);
     gfx_draw_str(3, 27, line, true);
-    snprintf(line, sizeof(line), "Nguon:%s | %s",
+    snprintf(line, sizeof(line), "Nguon:%s | <%s>",
              ac.power_on ? "ON " : "OFF", ac.proto);
     gfx_draw_str_clip(3, 39, GFX_WIDTH - 6, line, true);
 
@@ -1162,26 +1194,81 @@ static const char *const k_ac_cmds[6] = {
     "Doi Swing",
 };
 
-static void ac_exec_cmd(int cmd_idx)
+static void ac_exec_cmd(int cmd_idx, bool step_multi)
 {
     ac_state_t ac;
     svc_ir_get_ac_state(&ac);
+    char msg[26];
+
     switch (cmd_idx) {
-    case 0: ac.power_on = !ac.power_on; break;
-    case 1: if (ac.temp_c < 30) ac.temp_c++; break;
-    case 2: if (ac.temp_c > 16) ac.temp_c--; break;
-    case 3: ac.mode = (ac_mode_t)((ac.mode + 1) % AC_MODE_COUNT); break;
-    case 4: ac.fan = (ac_fan_t)((ac.fan + 1) % AC_FAN_COUNT); break;
-    case 5: ac.swing_on = !ac.swing_on; break;
-    default: return;
+    case 0:
+        ac.power_on = !ac.power_on;
+        snprintf(msg, sizeof(msg), "Nguon: %s", ac.power_on ? "ON" : "OFF");
+        break;
+    case 1:
+        if (ac.temp_c < 30) {
+            ac.temp_c++;
+            snprintf(msg, sizeof(msg), "Nhiet do: %uC", (unsigned)ac.temp_c);
+        } else {
+            snprintf(msg, sizeof(msg), "Nhiet do: %uC (Max)", (unsigned)ac.temp_c);
+        }
+        break;
+    case 2:
+        if (ac.temp_c > 16) {
+            ac.temp_c--;
+            snprintf(msg, sizeof(msg), "Nhiet do: %uC", (unsigned)ac.temp_c);
+        } else {
+            snprintf(msg, sizeof(msg), "Nhiet do: %uC (Min)", (unsigned)ac.temp_c);
+        }
+        break;
+    case 3:
+        if (step_multi) {
+            ac.mode = (ac_mode_t)((ac.mode + 1) % AC_MODE_COUNT);
+        }
+        snprintf(msg, sizeof(msg), "Gui Mode: %s", k_ac_modes[ac.mode]);
+        break;
+    case 4:
+        if (step_multi) {
+            ac.fan = (ac_fan_t)((ac.fan + 1) % AC_FAN_COUNT);
+        }
+        snprintf(msg, sizeof(msg), "Gui Gio: %s", k_ac_fans[ac.fan]);
+        break;
+    case 5:
+        if (step_multi) {
+            ac.swing_on = !ac.swing_on;
+        }
+        snprintf(msg, sizeof(msg), "Gui Dao gio: %s", ac.swing_on ? "ON" : "OFF");
+        break;
+    default:
+        return;
     }
+
     svc_ir_send_ac_state(&ac);
     trigger_tx_flash();
     svc_buzzer_beep(BEEP_TX);
-    char msg[26];
-    snprintf(msg, sizeof(msg), "AC %uC %s %s",
-             (unsigned)ac.temp_c, k_ac_modes[ac.mode], ac.power_on ? "ON" : "OFF");
     show_toast(msg);
+}
+
+static void ac_preview_step(int cmd_idx, int delta)
+{
+    ac_state_t ac;
+    svc_ir_get_ac_state(&ac);
+    if (cmd_idx == 3) {
+        int next = ((int)ac.mode + delta) % AC_MODE_COUNT;
+        if (next < 0) next += AC_MODE_COUNT;
+        ac.mode = (ac_mode_t)next;
+    } else if (cmd_idx == 4) {
+        int next = ((int)ac.fan + delta) % AC_FAN_COUNT;
+        if (next < 0) next += AC_FAN_COUNT;
+        ac.fan = (ac_fan_t)next;
+    } else if (cmd_idx == 5) {
+        ac.swing_on = !ac.swing_on;
+    } else {
+        return;
+    }
+    /* Local preview only: do NOT transmit IR until user confirms with OK */
+    svc_ir_set_ac_state(&ac);
+    svc_buzzer_beep(BEEP_KEY);
 }
 
 static void ac_keys_on_key(key_id_t key, key_gesture_t gest)
@@ -1206,33 +1293,55 @@ static void ac_keys_on_key(key_id_t key, key_gesture_t gest)
             s_ac_key_sel = (s_ac_key_sel + 1) % 6;
             keep_in_view(s_ac_key_sel, &s_ac_key_top, 4, 6);
             svc_buzzer_beep(BEEP_KEY);
+        } else if (key == KEY_LEFT) {
+            ac_preview_step(s_ac_key_sel, -1);
+        } else if (key == KEY_RIGHT) {
+            ac_preview_step(s_ac_key_sel, +1);
         } else if (key == KEY_OK) {
-            ac_exec_cmd(s_ac_key_sel);
+            /* Bat/Tat & Temp step+send immediately; Mode/Gio/Swing send selected option */
+            ac_exec_cmd(s_ac_key_sel, false);
         }
     } else {
         /* Direct shortcuts in MODE:ON */
-        if (key == KEY_PWR)        ac_exec_cmd(0);
-        else if (key == KEY_UP)    ac_exec_cmd(1);
-        else if (key == KEY_DOWN)  ac_exec_cmd(2);
-        else if (key == KEY_LEFT)  ac_exec_cmd(3);
-        else if (key == KEY_RIGHT) ac_exec_cmd(4);
-        else if (key == KEY_OK)    ac_exec_cmd(5);
+        if (key == KEY_PWR)        ac_exec_cmd(0, true);
+        else if (key == KEY_UP)    ac_exec_cmd(1, true);
+        else if (key == KEY_DOWN)  ac_exec_cmd(2, true);
+        else if (key == KEY_LEFT)  ac_exec_cmd(3, true);
+        else if (key == KEY_RIGHT) ac_exec_cmd(4, true);
+        else if (key == KEY_OK)    ac_exec_cmd(5, true);
     }
 }
 
 static void ac_keys_render(void)
 {
+    ac_state_t ac;
+    svc_ir_get_ac_state(&ac);
     gfx_draw_ir_topbar("DIEU HOA",
                        s_ac_mode_on ? "MODE:ON" : "MODE:OFF",
                        s_ac_mode_on, is_tx_flashing());
     const char *tags[6] = { "PWR", "UP", "DOWN", "LEFT", "RIGHT", "OK" };
+    char val_buf[10];
     for (int r = 0; r < 4; r++) {
         int idx = s_ac_key_top + r;
         if (idx >= 6) {
             break;
         }
+        const char *right = tags[idx];
+        if (!s_ac_mode_on) {
+            bool sel = (idx == s_ac_key_sel);
+            switch (idx) {
+            case 0: strlcpy(val_buf, ac.power_on ? "ON" : "OFF", sizeof(val_buf)); break;
+            case 1:
+            case 2: snprintf(val_buf, sizeof(val_buf), "%uC", (unsigned)ac.temp_c); break;
+            case 3: snprintf(val_buf, sizeof(val_buf), sel ? "<%s>" : "%s", k_ac_modes[ac.mode]); break;
+            case 4: snprintf(val_buf, sizeof(val_buf), sel ? "<%s>" : "%s", k_ac_fans[ac.fan]); break;
+            case 5: snprintf(val_buf, sizeof(val_buf), sel ? "<%s>" : "%s", ac.swing_on ? "ON" : "OFF"); break;
+            default: val_buf[0] = '\0'; break;
+            }
+            right = val_buf;
+        }
         draw_list_row(12 + r * 13, 12, k_ac_cmds[idx],
-                      s_ac_mode_on ? tags[idx] : NULL,
+                      right,
                       idx == s_ac_key_sel, true);
     }
     gfx_draw_scrollbar(12, 52, 6, 4, s_ac_key_top);

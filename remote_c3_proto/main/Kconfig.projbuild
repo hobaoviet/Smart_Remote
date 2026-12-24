@@ -16,6 +16,15 @@ menu "SmartRemote-V2 Configuration"
             ESP-IDF v5 RMT driver (services/ir_service.c) and Flash NVS store
             (services/nvs_store.c).
 
+    config REMOTE_ENABLE_IR_AC_REAL
+        bool "Enable real table-driven IR AC encoder (Phase 3)"
+        depends on REMOTE_ENABLE_IR_NVS_REAL
+        default y
+        help
+            Enable table-driven multi-brand Air Conditioner IR TX encoder
+            (Daikin, Panasonic, Gree, LG) with NVS state persistence in
+            main/services/ir_ac_encoder.c.
+
     config REMOTE_ENABLE_BLE_REAL
         bool "Enable real NimBLE Central client for Smart-Air-S3 (Phase 4)"
         default y

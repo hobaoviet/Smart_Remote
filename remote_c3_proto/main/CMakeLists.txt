@@ -17,6 +17,10 @@ if(CONFIG_REMOTE_ENABLE_IR_NVS_REAL)
     )
 endif()
 
+if(CONFIG_REMOTE_ENABLE_IR_AC_REAL)
+    list(APPEND PHASE1_SRCS "services/ir_ac_encoder.c")
+endif()
+
 if(CONFIG_REMOTE_ENABLE_BLE_REAL)
     list(APPEND PHASE1_SRCS "services/ble_service.c")
 endif()

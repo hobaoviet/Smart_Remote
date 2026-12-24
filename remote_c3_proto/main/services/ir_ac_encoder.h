@@ -51,11 +51,27 @@ typedef struct {
 
 /**
  * Generic table-driven encoder (Phase 3 implementation).
- * Encodes one or more byte frames into RMT symbols inside caller-provided
- * static buffer (capacity IR_AC_MAX_TX_SYMS).
+ * Encodes one byte frame into RMT symbols inside caller-provided static buffer
+ * (capacity IR_AC_MAX_TX_SYMS), automatically splitting gaps > 32767 us.
  */
 size_t ir_encode_generic(const ir_ac_timing_t *timing,
                          const uint8_t *frame_bytes,
                          size_t frame_len,
                          ir_sym_word_t *out_syms,
                          size_t max_syms);
+
+/**
+ * Append a pure LOW space gap (splitting > 32767 us across multiple symbols).
+ * Returns number of symbols appended, or 0 on overflow.
+ */
+size_t ir_append_space_gap(uint32_t gap_us,
+                           ir_sym_word_t *out_syms,
+                           size_t max_syms);
+
+/* Protocol registry & top-level AC encoder */
+uint8_t ir_ac_proto_count(void);
+const char *ir_ac_proto_name(uint8_t idx);
+int ir_ac_proto_find(const char *name);
+size_t ir_ac_encode(const ac_state_t *st,
+                    ir_sym_word_t *out_syms,
+                    size_t max_syms);

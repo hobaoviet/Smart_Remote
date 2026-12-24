@@ -51,6 +51,7 @@ bool svc_ir_clear_device(uint8_t dev_idx);
 void svc_ir_get_ac_state(ac_state_t *out);
 void svc_ir_set_ac_state(const ac_state_t *st);
 bool svc_ir_send_ac_state(const ac_state_t *st);
+void svc_ir_cycle_ac_proto(int8_t delta);
 
 /* Settings persistence (deferred write to protect Flash) */
 void svc_settings_load(app_settings_t *out);

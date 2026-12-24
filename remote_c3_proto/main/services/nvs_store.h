@@ -39,3 +39,7 @@ esp_err_t nvs_store_load_wave(uint16_t wave_id,
 
 bool nvs_store_wave_exists(uint16_t wave_id);
 void nvs_store_erase_wave(uint16_t wave_id);
+
+/* Persist/load local Air Conditioner state (Phase 3) */
+void nvs_store_load_ac_state(ac_state_t *out);
+void nvs_store_save_ac_state_deferred(const ac_state_t *st);

@@ -52,6 +52,7 @@ static int8_t s_ble_conn_idx = -1;
 static esp_timer_handle_t s_ble_scan_timer = NULL;
 #endif
 
+#if !CONFIG_REMOTE_ENABLE_IR_AC_REAL
 static ac_state_t s_ac_state = {
     .power_on = true,
     .temp_c = 25,
@@ -60,6 +61,7 @@ static ac_state_t s_ac_state = {
     .swing_on = true,
     .proto = "DAIKIN",
 };
+#endif
 
 #if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL
 static ir_dev_t s_ir_devs[MAX_IR_DEVICES];
@@ -70,7 +72,9 @@ static esp_timer_handle_t s_ir_cap_timer = NULL;
 #endif
 
 static esp_timer_handle_t s_tick_timer = NULL;
+#if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL || !CONFIG_REMOTE_ENABLE_IR_AC_REAL
 static esp_timer_handle_t s_ir_tx_timer = NULL;
+#endif
 static esp_timer_handle_t s_bz_timer = NULL;
 static uint32_t s_uptime_s = 0;
 
@@ -159,17 +163,11 @@ static void init_mock_ir_devices(void)
     s_ir_devs[0].slots[2] = (ir_slot_t){ .label = "Giam am", .bound_key = KEY_DOWN,  .learned = true };
     s_ir_devs[0].slots[3] = (ir_slot_t){ .label = "Kenh +",  .bound_key = KEY_RIGHT, .learned = false };
 
-    /* 1: Dieu hoa */
+    /* 1: Dieu hoa (Learn starts empty; built-in AC encoder handles standard commands) */
     strlcpy(s_ir_devs[1].name, "Dieu hoa", sizeof(s_ir_devs[1].name));
     strlcpy(s_ir_devs[1].short_name, "DIEU HOA", sizeof(s_ir_devs[1].short_name));
     s_ir_devs[1].kind = IR_DEV_AC;
-    s_ir_devs[1].slot_count = 6;
-    s_ir_devs[1].slots[0] = (ir_slot_t){ .label = "Bat/Tat",      .bound_key = KEY_PWR,   .learned = true };
-    s_ir_devs[1].slots[1] = (ir_slot_t){ .label = "Tang ND (+1)", .bound_key = KEY_UP,    .learned = true };
-    s_ir_devs[1].slots[2] = (ir_slot_t){ .label = "Giam ND (-1)", .bound_key = KEY_DOWN,  .learned = true };
-    s_ir_devs[1].slots[3] = (ir_slot_t){ .label = "Doi Mode",     .bound_key = KEY_LEFT,  .learned = true };
-    s_ir_devs[1].slots[4] = (ir_slot_t){ .label = "Doi Gio",      .bound_key = KEY_RIGHT, .learned = true };
-    s_ir_devs[1].slots[5] = (ir_slot_t){ .label = "Doi Swing",    .bound_key = KEY_OK,    .learned = true };
+    s_ir_devs[1].slot_count = 0;
 
     /* 2: Quat */
     strlcpy(s_ir_devs[2].name, "Quat", sizeof(s_ir_devs[2].name));
@@ -215,6 +213,7 @@ static void ble_scan_timer_cb(void *arg)
 }
 #endif
 
+#if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL || !CONFIG_REMOTE_ENABLE_IR_AC_REAL
 static void ir_tx_timer_cb(void *arg)
 {
     (void)arg;
@@ -224,6 +223,7 @@ static void ir_tx_timer_cb(void *arg)
     };
     app_post_event(&evt);
 }
+#endif
 
 #if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL
 static void ir_cap_timer_cb(void *arg)
@@ -297,14 +297,22 @@ void svc_init(void)
     ble_service_init();
 #endif
 
+#if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL || !CONFIG_REMOTE_ENABLE_IR_AC_REAL
     const esp_timer_create_args_t tx_args = {
         .callback = ir_tx_timer_cb,
         .name = "mock_ir_tx",
     };
     ESP_ERROR_CHECK(esp_timer_create(&tx_args, &s_ir_tx_timer));
+#endif
 
-    ESP_LOGI(TAG, "Services initialized (IR_REAL=%d, BLE_REAL=%d, Buzzer=GPIO%d)",
-             CONFIG_REMOTE_ENABLE_IR_NVS_REAL, CONFIG_REMOTE_ENABLE_BLE_REAL, BUZZER_GPIO);
+    ESP_LOGI(TAG, "Services initialized (IR_REAL=%d, AC_REAL=%d, BLE_REAL=%d, Buzzer=GPIO%d)",
+             CONFIG_REMOTE_ENABLE_IR_NVS_REAL,
+#ifdef CONFIG_REMOTE_ENABLE_IR_AC_REAL
+             CONFIG_REMOTE_ENABLE_IR_AC_REAL,
+#else
+             0,
+#endif
+             CONFIG_REMOTE_ENABLE_BLE_REAL, BUZZER_GPIO);
 }
 
 void svc_buzzer_beep(beep_type_t type)
@@ -473,11 +481,13 @@ void svc_air_get_state(air_state_t *out)
 }
 #endif /* !CONFIG_REMOTE_ENABLE_BLE_REAL */
 
+#if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL || !CONFIG_REMOTE_ENABLE_IR_AC_REAL
 static void trigger_mock_tx_done(void)
 {
     esp_timer_stop(s_ir_tx_timer);
     esp_timer_start_once(s_ir_tx_timer, 120 * 1000);
 }
+#endif
 
 /* ================= IR Devices & Learning (Mock only when real IR disabled) ================= */
 #if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL
@@ -674,6 +684,11 @@ bool svc_ir_clear_device(uint8_t dev_idx)
 }
 #endif /* !CONFIG_REMOTE_ENABLE_IR_NVS_REAL */
 
+#if !CONFIG_REMOTE_ENABLE_IR_AC_REAL
+static const char *const k_mock_ac_protos[4] = {
+    "DAIKIN", "PANASONIC", "GREE", "LG"
+};
+
 void svc_ir_get_ac_state(ac_state_t *out)
 {
     if (out != NULL) {
@@ -700,6 +715,24 @@ bool svc_ir_send_ac_state(const ac_state_t *st)
     trigger_mock_tx_done();
     return true;
 }
+
+void svc_ir_cycle_ac_proto(int8_t delta)
+{
+    int cur = 0;
+    for (int i = 0; i < 4; i++) {
+        if (strcmp(s_ac_state.proto, k_mock_ac_protos[i]) == 0) {
+            cur = i;
+            break;
+        }
+    }
+    int next = (cur + (int)delta) % 4;
+    if (next < 0) {
+        next += 4;
+    }
+    strlcpy(s_ac_state.proto, k_mock_ac_protos[next], sizeof(s_ac_state.proto));
+    ESP_LOGI(TAG, "Mock AC brand switched -> %s", s_ac_state.proto);
+}
+#endif /* !CONFIG_REMOTE_ENABLE_IR_AC_REAL */
 
 /* ================= Settings (Mock only when real NVS disabled) ================= */
 #if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL

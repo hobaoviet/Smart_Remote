@@ -24,6 +24,7 @@
 #define NVS_NAMESPACE           "sr_v2"
 #define NVS_KEY_CFG             "cfg"
 #define NVS_KEY_META            "ir_meta"
+#define NVS_KEY_AC              "ac_st"
 #define NVS_META_MAGIC          0x53523201U
 #define NVS_META_VERSION        1U
 #define NVS_CFG_SAVE_DELAY_US   (500 * 1000LL)  /* 500 ms deferred Flash write */
@@ -47,11 +48,20 @@ typedef struct {
 
 static SemaphoreHandle_t s_nvs_mutex = NULL;
 static esp_timer_handle_t s_cfg_save_timer = NULL;
+static esp_timer_handle_t s_ac_save_timer = NULL;
 static nvs_ir_meta_blob_t s_meta_scratch;
 static nvs_ir_wave_blob_t s_wave_scratch;
 static app_settings_t s_settings = {
     .buzzer_on = true,
     .screen_timeout = SCR_TO_30S,
+};
+static ac_state_t s_ac_pending = {
+    .power_on = true,
+    .temp_c = 25,
+    .mode = AC_MODE_COOL,
+    .fan = AC_FAN_AUTO,
+    .swing_on = true,
+    .proto = "DAIKIN",
 };
 
 static void make_wave_key(uint16_t wave_id, char out_key[12])
@@ -77,17 +87,11 @@ static void seed_default_ir_devices(ir_dev_t devs[MAX_IR_DEVICES],
     devs[0].slots[2] = (ir_slot_t){ .label = "Giam am", .bound_key = KEY_DOWN,  .learned = false };
     devs[0].slots[3] = (ir_slot_t){ .label = "Kenh +",  .bound_key = KEY_RIGHT, .learned = false };
 
-    /* 1: Dieu hoa */
+    /* 1: Dieu hoa (AC uses built-in protocol encoder; Learn starts empty for custom extra keys) */
     strlcpy(devs[1].name, "Dieu hoa", sizeof(devs[1].name));
     strlcpy(devs[1].short_name, "DIEU HOA", sizeof(devs[1].short_name));
     devs[1].kind = IR_DEV_AC;
-    devs[1].slot_count = 6;
-    devs[1].slots[0] = (ir_slot_t){ .label = "Bat/Tat",      .bound_key = KEY_PWR,   .learned = false };
-    devs[1].slots[1] = (ir_slot_t){ .label = "Tang ND (+1)", .bound_key = KEY_UP,    .learned = false };
-    devs[1].slots[2] = (ir_slot_t){ .label = "Giam ND (-1)", .bound_key = KEY_DOWN,  .learned = false };
-    devs[1].slots[3] = (ir_slot_t){ .label = "Doi Mode",     .bound_key = KEY_LEFT,  .learned = false };
-    devs[1].slots[4] = (ir_slot_t){ .label = "Doi Gio",      .bound_key = KEY_RIGHT, .learned = false };
-    devs[1].slots[5] = (ir_slot_t){ .label = "Doi Swing",    .bound_key = KEY_OK,    .learned = false };
+    devs[1].slot_count = 0;
 
     /* 2: Quat */
     strlcpy(devs[2].name, "Quat", sizeof(devs[2].name));
@@ -134,6 +138,34 @@ static void cfg_save_timer_cb(void *arg)
     }
 }
 
+static void ac_save_timer_cb(void *arg)
+{
+    (void)arg;
+    ac_state_t snap;
+
+    xSemaphoreTake(s_nvs_mutex, portMAX_DELAY);
+    snap = s_ac_pending;
+
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, NVS_KEY_AC, &snap, sizeof(snap));
+        if (err == ESP_OK) {
+            err = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    xSemaphoreGive(s_nvs_mutex);
+
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "AC state committed to NVS (%s pwr=%d %uC mode=%d fan=%d swing=%d)",
+                 snap.proto, snap.power_on, (unsigned)snap.temp_c,
+                 (int)snap.mode, (int)snap.fan, snap.swing_on);
+    } else {
+        ESP_LOGW(TAG, "AC state NVS commit failed: %s", esp_err_to_name(err));
+    }
+}
+
 void nvs_store_init(void)
 {
     if (s_nvs_mutex == NULL) {
@@ -147,6 +179,14 @@ void nvs_store_init(void)
             .name = "nvs_cfg_save",
         };
         ESP_ERROR_CHECK(esp_timer_create(&args, &s_cfg_save_timer));
+    }
+
+    if (s_ac_save_timer == NULL) {
+        const esp_timer_create_args_t args = {
+            .callback = ac_save_timer_cb,
+            .name = "nvs_ac_save",
+        };
+        ESP_ERROR_CHECK(esp_timer_create(&args, &s_ac_save_timer));
     }
 
     /* Load persisted settings (keep defaults if absent or invalid) */
@@ -262,9 +302,38 @@ void nvs_store_load_ir_meta(ir_dev_t devs[MAX_IR_DEVICES],
             if (*out_next_wave_id <= max_seen_id) {
                 *out_next_wave_id = (uint16_t)(max_seen_id + 1U);
             }
+            /* Migrate legacy pre-Phase3 AC device: strip the 6 unlearned default slots */
+            bool needs_resave = false;
+            for (int d = 0; d < MAX_IR_DEVICES; d++) {
+                if (devs[d].kind == IR_DEV_AC && devs[d].slot_count == 6 &&
+                    strcmp(devs[d].slots[0].label, "Bat/Tat") == 0 &&
+                    strcmp(devs[d].slots[5].label, "Doi Swing") == 0) {
+                    bool any_learned = false;
+                    for (int s = 0; s < 6; s++) {
+                        if (devs[d].slots[s].learned) {
+                            any_learned = true;
+                            break;
+                        }
+                    }
+                    if (!any_learned) {
+                        devs[d].slot_count = 0;
+                        memset(devs[d].slots, 0, sizeof(devs[d].slots));
+                        memset(wave_ids[d], 0, sizeof(wave_ids[d]));
+                        needs_resave = true;
+                        ESP_LOGI(TAG, "Cleared legacy 6 unlearned default slots from '%s'",
+                                 devs[d].name);
+                    }
+                }
+            }
             loaded_ok = true;
             ESP_LOGI(TAG, "Loaded IR metadata from NVS (next_wave_id=%u)",
                      (unsigned)(*out_next_wave_id));
+            if (needs_resave) {
+                nvs_close(h);
+                xSemaphoreGive(s_nvs_mutex);
+                nvs_store_save_ir_meta(devs, wave_ids, *out_next_wave_id);
+                return;
+            }
         }
         nvs_close(h);
     }
@@ -438,6 +507,72 @@ void nvs_store_erase_wave(uint16_t wave_id)
         nvs_close(h);
     }
     xSemaphoreGive(s_nvs_mutex);
+}
+
+void nvs_store_load_ac_state(ac_state_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+
+    ac_state_t def = {
+        .power_on = true,
+        .temp_c = 25,
+        .mode = AC_MODE_COOL,
+        .fan = AC_FAN_AUTO,
+        .swing_on = true,
+        .proto = "DAIKIN",
+    };
+
+    xSemaphoreTake(s_nvs_mutex, portMAX_DELAY);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK) {
+        ac_state_t loaded;
+        size_t sz = sizeof(loaded);
+        if (nvs_get_blob(h, NVS_KEY_AC, &loaded, &sz) == ESP_OK && sz == sizeof(loaded)) {
+            loaded.proto[sizeof(loaded.proto) - 1] = '\0';
+            if (loaded.temp_c < 16) {
+                loaded.temp_c = 16;
+            } else if (loaded.temp_c > 30) {
+                loaded.temp_c = 30;
+            }
+            if ((int)loaded.mode < 0 || loaded.mode >= AC_MODE_COUNT) {
+                loaded.mode = AC_MODE_COOL;
+            }
+            if ((int)loaded.fan < 0 || loaded.fan >= AC_FAN_COUNT) {
+                loaded.fan = AC_FAN_AUTO;
+            }
+            if (loaded.proto[0] == '\0') {
+                strlcpy(loaded.proto, "DAIKIN", sizeof(loaded.proto));
+            }
+            def = loaded;
+            ESP_LOGI(TAG, "Loaded AC state from NVS (%s pwr=%d %uC mode=%d fan=%d swing=%d)",
+                     def.proto, def.power_on, (unsigned)def.temp_c,
+                     (int)def.mode, (int)def.fan, def.swing_on);
+        }
+        nvs_close(h);
+    }
+    s_ac_pending = def;
+    xSemaphoreGive(s_nvs_mutex);
+
+    *out = def;
+}
+
+void nvs_store_save_ac_state_deferred(const ac_state_t *st)
+{
+    if (st == NULL) {
+        return;
+    }
+
+    xSemaphoreTake(s_nvs_mutex, portMAX_DELAY);
+    s_ac_pending = *st;
+    s_ac_pending.proto[sizeof(s_ac_pending.proto) - 1] = '\0';
+    xSemaphoreGive(s_nvs_mutex);
+
+    if (s_ac_save_timer != NULL) {
+        esp_timer_stop(s_ac_save_timer);
+        esp_timer_start_once(s_ac_save_timer, NVS_CFG_SAVE_DELAY_US);
+    }
 }
 
 #endif /* CONFIG_REMOTE_ENABLE_IR_NVS_REAL */
