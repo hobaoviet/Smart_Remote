@@ -68,6 +68,6 @@ void app_main(void)
 
     keypad_matrix_init();
 
-    ESP_LOGI(TAG, "SmartRemote-V2 Phase 1 started (OLED SDA=GPIO%d SCL=GPIO%d addr=0x%02X)",
-             OLED_I2C_SDA, OLED_I2C_SCL, OLED_I2C_ADDR);
+    ESP_LOGI(TAG, "SmartRemote-V2 started (OLED SDA=GPIO%d SCL=GPIO%d, IR TX=GPIO%d RX=GPIO%d)",
+             OLED_I2C_SDA, OLED_I2C_SCL, IR_TX_GPIO, IR_RX_GPIO);
 }

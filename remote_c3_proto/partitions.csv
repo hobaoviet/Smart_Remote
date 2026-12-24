@@ -1,0 +1,6 @@
+# SmartRemote-V2 (ESP32-C3 4MB Flash)
+# 128 KB NVS holds 100+ raw IR waveforms, device metadata, settings, and BLE/PHY data.
+# Name,   Type, SubType, Offset,  Size, Flags
+nvs,      data, nvs,     0x9000,  0x20000,
+phy_init, data, phy,     0x29000, 0x1000,
+factory,  app,  factory, 0x30000, 0x180000,

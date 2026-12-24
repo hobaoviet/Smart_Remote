@@ -10,6 +10,13 @@ if(CONFIG_REMOTE_USE_MOCK_SERVICES)
     list(APPEND PHASE1_SRCS "services/services_mock.c")
 endif()
 
+if(CONFIG_REMOTE_ENABLE_IR_NVS_REAL)
+    list(APPEND PHASE1_SRCS
+        "services/nvs_store.c"
+        "services/ir_service.c"
+    )
+endif()
+
 if(CONFIG_REMOTE_ENABLE_BLE_REAL)
     list(APPEND PHASE1_SRCS "services/ble_service.c")
 endif()
@@ -22,6 +29,7 @@ idf_component_register(
         bt
         esp_driver_i2c
         esp_driver_gpio
+        esp_driver_rmt
         esp_lcd
         esp_timer
 )
