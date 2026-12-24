@@ -108,6 +108,41 @@ typedef struct {
 } ir_dev_t;
 
 /* ================= Smart-Air State ================= */
+#define MAX_OTA_VERSIONS        6
+#define OTA_VER_STR_LEN         12
+
+typedef enum {
+    OTA_ST_IDLE = 0,
+    OTA_ST_LOADING,
+    OTA_ST_STARTING,
+    OTA_ST_DOWNLOADING,
+    OTA_ST_VERIFYING,
+    OTA_ST_REBOOTING,
+    OTA_ST_SUCCESS,
+    OTA_ST_FAILED,
+} ota_status_t;
+
+typedef enum {
+    OTA_ERR_NONE = 0,
+    OTA_ERR_OFFLINE,
+    OTA_ERR_BUSY,
+    OTA_ERR_NOT_FOUND,
+    OTA_ERR_DOWNLOAD,
+    OTA_ERR_SHA256,
+    OTA_ERR_ROLLBACK,
+    OTA_ERR_TIMEOUT,
+} ota_err_t;
+
+typedef struct {
+    char cur_ver[OTA_VER_STR_LEN];
+    char target_ver[OTA_VER_STR_LEN];
+    ota_status_t status;
+    uint8_t progress;       /* 0..100 */
+    ota_err_t err_code;
+    uint8_t count;          /* 0..MAX_OTA_VERSIONS */
+    char versions[MAX_OTA_VERSIONS][OTA_VER_STR_LEN];
+} air_ota_info_t;
+
 typedef struct {
     bool relay[3];          /* R1=Quat, R2=Loc KK, R3=Tao am */
     float temp_c;

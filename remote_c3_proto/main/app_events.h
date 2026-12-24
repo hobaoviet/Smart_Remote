@@ -14,6 +14,7 @@ typedef enum {
     EVT_BLE_STATE,
     EVT_BLE_SCAN_DONE,
     EVT_AIR_TELEMETRY,
+    EVT_AIR_OTA_UPDATE,
     EVT_BAT_UPDATE,
     EVT_SCREEN_TIMEOUT,
     EVT_TICK_1S,
@@ -42,6 +43,11 @@ typedef struct {
         struct {
             uint8_t count;
         } ble_scan;
+        struct {
+            uint8_t status;
+            uint8_t progress;
+            uint8_t err_code;
+        } ota;
         struct {
             int8_t pct;     /* -1 = no battery attached */
         } bat;

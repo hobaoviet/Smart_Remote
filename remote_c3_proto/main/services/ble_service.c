@@ -34,6 +34,11 @@
 #define CMD_SET_RELAY           0x01
 #define CMD_SET_ALL_RELAYS      0x02
 #define CMD_REQUEST_SYNC        0x03
+#define CMD_OTA_REFRESH         0x05
+#define CMD_OTA_START           0x06
+#define CMD_OTA_ACK_RESULT      0x07
+
+#define BLE_OTA_REBOOT_TIMEOUT_US (60LL * 1000 * 1000)
 
 typedef struct __attribute__((packed)) {
     uint8_t relay_mask;
@@ -50,6 +55,15 @@ typedef struct __attribute__((packed)) {
     uint8_t valid_mask;
     uint8_t reserved[3];
 } ble_telemetry_pkt_t;
+
+typedef struct __attribute__((packed)) {
+    char cur_ver[OTA_VER_STR_LEN];
+    uint8_t status;
+    uint8_t progress;
+    uint8_t err_code;
+    uint8_t count;
+    char versions[MAX_OTA_VERSIONS][OTA_VER_STR_LEN];
+} ble_ota_pkt_t; /* 88 bytes */
 
 /* Service UUID: a7e10100-4c2b-4f8a-9b3e-1234567890ab (little-endian) */
 static const ble_uuid128_t s_svc_uuid = BLE_UUID128_INIT(
@@ -72,6 +86,11 @@ static const ble_uuid128_t s_tel_chr_uuid = BLE_UUID128_INIT(
     0x8a, 0x4f, 0x2b, 0x4c, 0x03, 0x01, 0xe1, 0xa7
 );
 
+static const ble_uuid128_t s_ota_chr_uuid = BLE_UUID128_INIT(
+    0xab, 0x90, 0x78, 0x56, 0x34, 0x12, 0x3e, 0x9b,
+    0x8a, 0x4f, 0x2b, 0x4c, 0x04, 0x01, 0xe1, 0xa7
+);
+
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static uint8_t s_own_addr_type = BLE_OWN_ADDR_PUBLIC;
@@ -81,8 +100,10 @@ static uint16_t s_svc_end = 0;
 static uint16_t s_cmd_val_handle = 0;
 static uint16_t s_state_val_handle = 0;
 static uint16_t s_tel_val_handle = 0;
+static uint16_t s_ota_val_handle = 0;
 static uint16_t s_state_cccd_handle = 0;
 static uint16_t s_tel_cccd_handle = 0;
+static uint16_t s_ota_cccd_handle = 0;
 
 static volatile bool s_host_synced = false;
 static volatile bool s_ready = false;
@@ -109,14 +130,53 @@ static air_state_t s_air = {
     .hum_pct = 0.0f,
     .co_ppm = 0,
     .gas_ppm = 0,
-    .active_ota_idx = 1,
+    .active_ota_idx = 0,
 };
+
+static air_ota_info_t s_ota = {
+    .cur_ver = "---",
+    .target_ver = "",
+    .status = OTA_ST_IDLE,
+    .progress = 0,
+    .err_code = OTA_ERR_NONE,
+    .count = 0,
+};
+static bool s_ota_awaiting_reboot = false;
 
 static esp_timer_handle_t s_rescan_timer = NULL;
 static esp_timer_handle_t s_rssi_timer = NULL;
+static esp_timer_handle_t s_ota_reboot_timer = NULL;
 
 static void start_scan_internal(bool auto_connect);
 static int connect_to_target_addr(void);
+
+static void ota_reboot_timer_cb(void *arg)
+{
+    (void)arg;
+    bool timed_out = false;
+    portENTER_CRITICAL(&s_lock);
+    if (s_ota_awaiting_reboot) {
+        s_ota_awaiting_reboot = false;
+        s_ota.status = OTA_ST_FAILED;
+        s_ota.progress = 0;
+        s_ota.err_code = OTA_ERR_TIMEOUT;
+        timed_out = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+
+    if (timed_out) {
+        ESP_LOGW(TAG, "OTA reboot verification timed out (60s)");
+        app_event_t evt = {
+            .type = EVT_AIR_OTA_UPDATE,
+            .data.ota = {
+                .status = OTA_ST_FAILED,
+                .progress = 0,
+                .err_code = OTA_ERR_TIMEOUT,
+            },
+        };
+        app_post_event(&evt);
+    }
+}
 
 static void rssi_timer_cb(void *arg)
 {
@@ -158,8 +218,10 @@ static void reset_handles(void)
     s_cmd_val_handle = 0;
     s_state_val_handle = 0;
     s_tel_val_handle = 0;
+    s_ota_val_handle = 0;
     s_state_cccd_handle = 0;
     s_tel_cccd_handle = 0;
+    s_ota_cccd_handle = 0;
     s_ready = false;
     s_connecting = false;
     s_ble_devs[0].connected = false;
@@ -245,6 +307,56 @@ static void apply_telemetry_pkt(const ble_telemetry_pkt_t *pkt)
     app_post_event(&evt);
 }
 
+static void apply_ota_pkt(const ble_ota_pkt_t *pkt)
+{
+    uint8_t cnt = (pkt->count <= MAX_OTA_VERSIONS) ? pkt->count : MAX_OTA_VERSIONS;
+    ota_status_t st = (pkt->status <= OTA_ST_FAILED) ? (ota_status_t)pkt->status : OTA_ST_IDLE;
+    ota_err_t err = (pkt->err_code <= OTA_ERR_TIMEOUT) ? (ota_err_t)pkt->err_code : OTA_ERR_NONE;
+
+    portENTER_CRITICAL(&s_lock);
+    strlcpy(s_ota.cur_ver, pkt->cur_ver, sizeof(s_ota.cur_ver));
+    if (s_ota.cur_ver[0] == '\0') {
+        strlcpy(s_ota.cur_ver, "---", sizeof(s_ota.cur_ver));
+    }
+    s_ota.count = cnt;
+    memset(s_ota.versions, 0, sizeof(s_ota.versions));
+    for (uint8_t i = 0; i < cnt; i++) {
+        strlcpy(s_ota.versions[i], pkt->versions[i], sizeof(s_ota.versions[i]));
+    }
+    s_ota.status = st;
+    s_ota.progress = (pkt->progress <= 100) ? pkt->progress : 100;
+    s_ota.err_code = err;
+
+    if (st == OTA_ST_REBOOTING) {
+        s_ota_awaiting_reboot = true;
+    } else if (st == OTA_ST_SUCCESS || st == OTA_ST_FAILED || st == OTA_ST_IDLE) {
+        s_ota_awaiting_reboot = false;
+    }
+    portEXIT_CRITICAL(&s_lock);
+
+    if (st == OTA_ST_REBOOTING && s_ota_reboot_timer != NULL) {
+        esp_timer_stop(s_ota_reboot_timer);
+        esp_timer_start_once(s_ota_reboot_timer, BLE_OTA_REBOOT_TIMEOUT_US);
+    } else if ((st == OTA_ST_SUCCESS || st == OTA_ST_FAILED || st == OTA_ST_IDLE) &&
+               s_ota_reboot_timer != NULL) {
+        esp_timer_stop(s_ota_reboot_timer);
+    }
+
+    ESP_LOGI(TAG, "OTA_INFO: cur=%s status=%u pct=%u err=%u count=%u",
+             s_ota.cur_ver, (unsigned)st, (unsigned)pkt->progress,
+             (unsigned)err, (unsigned)cnt);
+
+    app_event_t evt = {
+        .type = EVT_AIR_OTA_UPDATE,
+        .data.ota = {
+            .status = (uint8_t)st,
+            .progress = (pkt->progress <= 100) ? pkt->progress : 100,
+            .err_code = (uint8_t)err,
+        },
+    };
+    app_post_event(&evt);
+}
+
 static int on_read_cb(uint16_t conn_handle,
                       const struct ble_gatt_error *error,
                       struct ble_gatt_attr *attr,
@@ -266,6 +378,8 @@ static int on_read_cb(uint16_t conn_handle,
         /* Chain TELEMETRY read sequentially to avoid overlapping GATT procedures */
         if (s_tel_val_handle != 0) {
             ble_gattc_read(conn_handle, s_tel_val_handle, on_read_cb, NULL);
+        } else if (s_ota_val_handle != 0) {
+            ble_gattc_read(conn_handle, s_ota_val_handle, on_read_cb, NULL);
         }
     } else if (attr->handle == s_tel_val_handle && len == sizeof(ble_telemetry_pkt_t)) {
         ble_telemetry_pkt_t pkt;
@@ -273,7 +387,62 @@ static int on_read_cb(uint16_t conn_handle,
         if (ble_hs_mbuf_to_flat(attr->om, &pkt, sizeof(pkt), &copied) == 0 && copied == sizeof(pkt)) {
             apply_telemetry_pkt(&pkt);
         }
+        /* Chain OTA_INFO read */
+        if (s_ota_val_handle != 0) {
+            ble_gattc_read(conn_handle, s_ota_val_handle, on_read_cb, NULL);
+        }
+    } else if (attr->handle == s_ota_val_handle && len == sizeof(ble_ota_pkt_t)) {
+        ble_ota_pkt_t pkt;
+        uint16_t copied = 0;
+        if (ble_hs_mbuf_to_flat(attr->om, &pkt, sizeof(pkt), &copied) == 0 && copied == sizeof(pkt)) {
+            apply_ota_pkt(&pkt);
+        }
     }
+    return 0;
+}
+
+static void finish_ble_ready(uint16_t conn_handle)
+{
+    s_ready = true;
+    s_ble_devs[0].connected = true;
+    if (s_rssi_timer != NULL) {
+        esp_timer_stop(s_rssi_timer);
+        esp_timer_start_periodic(s_rssi_timer, BLE_RSSI_POLL_US);
+    }
+    ESP_LOGI(TAG, "Smart-Air-S3 ready (subscribed STATE + TELEMETRY%s)",
+             (s_ota_cccd_handle != 0) ? " + OTA_INFO" : "");
+
+    app_event_t evt = {
+        .type = EVT_BLE_STATE,
+        .data.ble = {
+            .connected = true,
+            .rssi_pct = s_rssi_pct,
+            .dev_idx = 0,
+        },
+    };
+    app_post_event(&evt);
+
+    /* Read initial STATE_SYNC (chains TELEMETRY -> OTA_INFO sequentially) */
+    if (s_state_val_handle != 0) {
+        ble_gattc_read(conn_handle, s_state_val_handle, on_read_cb, NULL);
+    } else if (s_tel_val_handle != 0) {
+        ble_gattc_read(conn_handle, s_tel_val_handle, on_read_cb, NULL);
+    } else if (s_ota_val_handle != 0) {
+        ble_gattc_read(conn_handle, s_ota_val_handle, on_read_cb, NULL);
+    }
+}
+
+static int on_ota_cccd_write_cb(uint16_t conn_handle,
+                                const struct ble_gatt_error *error,
+                                struct ble_gatt_attr *attr,
+                                void *arg)
+{
+    (void)attr;
+    (void)arg;
+    if (error->status != 0) {
+        ESP_LOGW(TAG, "OTA_INFO CCCD write failed (status=%d)", error->status);
+    }
+    finish_ble_ready(conn_handle);
     return 0;
 }
 
@@ -289,29 +458,16 @@ static int on_tel_cccd_write_cb(uint16_t conn_handle,
         ESP_LOGW(TAG, "TELEMETRY CCCD write failed (status=%d)", error->status);
     }
 
-    s_ready = true;
-    s_ble_devs[0].connected = true;
-    if (s_rssi_timer != NULL) {
-        esp_timer_stop(s_rssi_timer);
-        esp_timer_start_periodic(s_rssi_timer, BLE_RSSI_POLL_US);
-    }
-    ESP_LOGI(TAG, "Smart-Air-S3 ready (subscribed STATE + TELEMETRY)");
-
-    app_event_t evt = {
-        .type = EVT_BLE_STATE,
-        .data.ble = {
-            .connected = true,
-            .rssi_pct = s_rssi_pct,
-            .dev_idx = 0,
-        },
-    };
-    app_post_event(&evt);
-
-    /* Read initial STATE_SYNC (which chains TELEMETRY read on completion) */
-    if (s_state_val_handle != 0) {
-        ble_gattc_read(conn_handle, s_state_val_handle, on_read_cb, NULL);
-    } else if (s_tel_val_handle != 0) {
-        ble_gattc_read(conn_handle, s_tel_val_handle, on_read_cb, NULL);
+    if (s_ota_cccd_handle != 0) {
+        uint8_t cccd[2] = {0x01, 0x00};
+        int rc = ble_gattc_write_flat(conn_handle, s_ota_cccd_handle,
+                                      cccd, sizeof(cccd), on_ota_cccd_write_cb, NULL);
+        if (rc != 0) {
+            ESP_LOGW(TAG, "OTA_INFO CCCD write start failed (rc=%d)", rc);
+            finish_ble_ready(conn_handle);
+        }
+    } else {
+        finish_ble_ready(conn_handle);
     }
     return 0;
 }
@@ -360,9 +516,14 @@ static int on_dsc_disc_cb(uint16_t conn_handle,
                 s_state_cccd_handle = dsc->handle;
                 ESP_LOGI(TAG, "Found STATE_SYNC CCCD=0x%04X", s_state_cccd_handle);
             } else if (s_tel_cccd_handle == 0 && s_tel_val_handle != 0 &&
-                       dsc->handle > s_tel_val_handle) {
+                       dsc->handle > s_tel_val_handle &&
+                       (s_ota_val_handle == 0 || dsc->handle < s_ota_val_handle)) {
                 s_tel_cccd_handle = dsc->handle;
                 ESP_LOGI(TAG, "Found TELEMETRY CCCD=0x%04X", s_tel_cccd_handle);
+            } else if (s_ota_cccd_handle == 0 && s_ota_val_handle != 0 &&
+                       dsc->handle > s_ota_val_handle) {
+                s_ota_cccd_handle = dsc->handle;
+                ESP_LOGI(TAG, "Found OTA_INFO CCCD=0x%04X", s_ota_cccd_handle);
             }
         }
         return 0;
@@ -406,6 +567,9 @@ static int on_chr_disc_cb(uint16_t conn_handle,
         } else if (ble_uuid_cmp(&chr->uuid.u, &s_tel_chr_uuid.u) == 0) {
             s_tel_val_handle = chr->val_handle;
             ESP_LOGI(TAG, "Found TELEMETRY=0x%04X", s_tel_val_handle);
+        } else if (ble_uuid_cmp(&chr->uuid.u, &s_ota_chr_uuid.u) == 0) {
+            s_ota_val_handle = chr->val_handle;
+            ESP_LOGI(TAG, "Found OTA_INFO=0x%04X", s_ota_val_handle);
         }
         return 0;
     }
@@ -461,6 +625,26 @@ static int on_svc_disc_cb(uint16_t conn_handle,
 
     ESP_LOGW(TAG, "Service discovery error (status=%d)", error->status);
     ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+    return 0;
+}
+
+static int on_mtu_cb(uint16_t conn_handle,
+                     const struct ble_gatt_error *error,
+                     uint16_t mtu,
+                     void *arg)
+{
+    (void)arg;
+    if (error->status == 0) {
+        ESP_LOGI(TAG, "ATT MTU negotiated: %u bytes", (unsigned)mtu);
+    } else {
+        ESP_LOGW(TAG, "ATT MTU exchange status=%d (continuing)", error->status);
+    }
+    int rc = ble_gattc_disc_svc_by_uuid(conn_handle, &s_svc_uuid.u,
+                                        on_svc_disc_cb, NULL);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "disc_svc_by_uuid failed (rc=%d)", rc);
+        ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+    }
     return 0;
 }
 
@@ -525,12 +709,15 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         if (event->connect.status == 0) {
             reset_handles();
             s_conn_handle = event->connect.conn_handle;
-            ESP_LOGI(TAG, "Connected (handle=%u), discovering GATT...", s_conn_handle);
-            int rc = ble_gattc_disc_svc_by_uuid(s_conn_handle, &s_svc_uuid.u,
-                                                on_svc_disc_cb, NULL);
+            ESP_LOGI(TAG, "Connected (handle=%u), negotiating MTU & discovering GATT...", s_conn_handle);
+            int rc = ble_gattc_exchange_mtu(s_conn_handle, on_mtu_cb, NULL);
             if (rc != 0) {
-                ESP_LOGW(TAG, "disc_svc_by_uuid failed (rc=%d)", rc);
-                ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                ESP_LOGW(TAG, "exchange_mtu failed (rc=%d), discovering GATT directly", rc);
+                rc = ble_gattc_disc_svc_by_uuid(s_conn_handle, &s_svc_uuid.u,
+                                                on_svc_disc_cb, NULL);
+                if (rc != 0) {
+                    ble_gap_terminate(s_conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+                }
             }
         } else {
             ESP_LOGW(TAG, "Connect failed (status=%d)", event->connect.status);
@@ -547,6 +734,12 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "Disconnected (reason=%d)", event->disconnect.reason);
         reset_handles();
+        portENTER_CRITICAL(&s_lock);
+        if (!s_ota_awaiting_reboot && s_ota.status != OTA_ST_IDLE) {
+            s_ota.status = OTA_ST_IDLE;
+            s_ota.progress = 0;
+        }
+        portEXIT_CRITICAL(&s_lock);
         {
             app_event_t evt = {
                 .type = EVT_BLE_STATE,
@@ -577,6 +770,14 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
                 copied == sizeof(pkt)) {
                 apply_telemetry_pkt(&pkt);
             }
+        } else if (event->notify_rx.attr_handle == s_ota_val_handle &&
+                   OS_MBUF_PKTLEN(event->notify_rx.om) == sizeof(ble_ota_pkt_t)) {
+            ble_ota_pkt_t pkt;
+            uint16_t copied = 0;
+            if (ble_hs_mbuf_to_flat(event->notify_rx.om, &pkt, sizeof(pkt), &copied) == 0 &&
+                copied == sizeof(pkt)) {
+                apply_ota_pkt(&pkt);
+            }
         }
         return 0;
 
@@ -598,7 +799,7 @@ static int connect_to_target_addr(void)
         .scan_window = 16,
         .itvl_min = 12,               /* 15 ms */
         .itvl_max = 16,               /* 20 ms */
-        .latency = 0,
+        .latency = 4,                 /* Skip idle intervals for S3 Wi-Fi coex; 0-latency on active TX/RX */
         .supervision_timeout = 600,   /* 6 s */
         .min_ce_len = 0,
         .max_ce_len = 0,
@@ -698,6 +899,12 @@ void ble_service_init(void)
         .name = "ble_svc_rssi",
     };
     ESP_ERROR_CHECK(esp_timer_create(&rssi_args, &s_rssi_timer));
+
+    const esp_timer_create_args_t ota_to_args = {
+        .callback = ota_reboot_timer_cb,
+        .name = "ble_ota_reboot",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&ota_to_args, &s_ota_reboot_timer));
 
     ESP_ERROR_CHECK(nimble_port_init());
     ble_hs_cfg.reset_cb = on_ble_reset;
@@ -827,10 +1034,63 @@ bool svc_air_request_sync(void)
 
 bool svc_air_send_ota_cmd(uint8_t ver_idx, const char *ver_str)
 {
+    if (!svc_ble_is_connected() || s_ota_val_handle == 0) {
+        return false;
+    }
+    if (!send_ctrl_cmd(CMD_OTA_START, ver_idx)) {
+        return false;
+    }
+    portENTER_CRITICAL(&s_lock);
     s_air.active_ota_idx = ver_idx;
-    ESP_LOGI(TAG, "OTA BLE command placeholder: %s (idx=%u)",
+    if (ver_str != NULL) {
+        strlcpy(s_ota.target_ver, ver_str, sizeof(s_ota.target_ver));
+    }
+    s_ota.status = OTA_ST_STARTING;
+    s_ota.progress = 0;
+    s_ota.err_code = OTA_ERR_NONE;
+    portEXIT_CRITICAL(&s_lock);
+    ESP_LOGI(TAG, "OTA start requested via BLE: %s (idx=%u)",
              ver_str ? ver_str : "?", (unsigned)ver_idx);
-    return svc_ble_is_connected();
+    return true;
+}
+
+void svc_air_get_ota_info(air_ota_info_t *out)
+{
+    if (out != NULL) {
+        portENTER_CRITICAL(&s_lock);
+        *out = s_ota;
+        portEXIT_CRITICAL(&s_lock);
+    }
+}
+
+bool svc_air_request_ota_list(void)
+{
+    if (!svc_ble_is_connected() || s_ota_val_handle == 0) {
+        return false;
+    }
+    if (!send_ctrl_cmd(CMD_OTA_REFRESH, 0x00U)) {
+        return false;
+    }
+    portENTER_CRITICAL(&s_lock);
+    if (s_ota.status == OTA_ST_IDLE) {
+        s_ota.status = OTA_ST_LOADING;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return true;
+}
+
+void svc_air_ack_ota_result(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    if (s_ota.status == OTA_ST_SUCCESS || s_ota.status == OTA_ST_FAILED) {
+        s_ota.status = OTA_ST_IDLE;
+        s_ota.progress = 0;
+        s_ota.err_code = OTA_ERR_NONE;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (svc_ble_is_connected() && s_ota_val_handle != 0) {
+        send_ctrl_cmd(CMD_OTA_ACK_RESULT, 0x00U);
+    }
 }
 
 void svc_air_get_state(air_state_t *out)

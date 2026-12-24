@@ -340,6 +340,28 @@ void svc_air_get_state(air_state_t *out)
         *out = s_air;
     }
 }
+
+void svc_air_get_ota_info(air_ota_info_t *out)
+{
+    if (out != NULL) {
+        memset(out, 0, sizeof(*out));
+        strlcpy(out->cur_ver, "1.2.0", sizeof(out->cur_ver));
+        out->count = 3;
+        strlcpy(out->versions[0], "1.3.0", sizeof(out->versions[0]));
+        strlcpy(out->versions[1], "1.2.0", sizeof(out->versions[1]));
+        strlcpy(out->versions[2], "1.1.0", sizeof(out->versions[2]));
+        out->status = OTA_ST_IDLE;
+    }
+}
+
+bool svc_air_request_ota_list(void)
+{
+    return true;
+}
+
+void svc_air_ack_ota_result(void)
+{
+}
 #endif /* !CONFIG_REMOTE_ENABLE_BLE_REAL */
 
 #if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL || !CONFIG_REMOTE_ENABLE_IR_AC_REAL

@@ -30,6 +30,9 @@ bool svc_air_set_all_relays(bool on);
 bool svc_air_request_sync(void);
 bool svc_air_send_ota_cmd(uint8_t ver_idx, const char *ver_str);
 void svc_air_get_state(air_state_t *out);
+void svc_air_get_ota_info(air_ota_info_t *out);
+bool svc_air_request_ota_list(void);
+void svc_air_ack_ota_result(void);
 
 /* IR Devices & Learning */
 uint8_t svc_ir_get_dev_count(void);

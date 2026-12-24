@@ -51,8 +51,6 @@ static const char *const k_ac_fans[AC_FAN_COUNT]   = { "AUTO", "LOW", "MED", "HI
 static const char *const k_timeout_labels[SCR_TO_COUNT] = { "15s", "30s", "60s", "Tat" };
 static const uint32_t k_timeout_secs[SCR_TO_COUNT] = { 15, 30, 60, 0 };
 
-static const char *const k_ota_versions[3] = { "v1.3.0", "v1.2.0", "v1.1.0" };
-
 /* Keyboard 10x4 layout: A-Z, 0-9, '_', '<' (del), 'O' ([OK]) */
 #define KB_COLS 10
 #define KB_ROWS 4
@@ -79,7 +77,7 @@ static esp_timer_handle_t s_ui_anim_timer = NULL;
 /* Generic list cursor state per navigation context */
 static int s_menu_sel = 0;
 static int s_air_sel = 0, s_air_top = 0;
-static int s_ota_sel = 0;
+static int s_ota_sel = 0, s_ota_top = 0;
 static int s_ir_list_sel = 0, s_ir_list_top = 0;
 static int s_ir_dev_sel = 0;
 static int s_learn_sel = 0, s_learn_top = 0;
@@ -412,42 +410,154 @@ static void air_sensor_render(void)
 }
 
 /* ================= 5. SCR_AIR_OTA ================= */
+static bool air_ota_is_busy(ota_status_t st)
+{
+    return (st == OTA_ST_STARTING || st == OTA_ST_DOWNLOADING ||
+            st == OTA_ST_VERIFYING || st == OTA_ST_REBOOTING);
+}
+
+static void air_ota_on_enter(void)
+{
+    s_ota_sel = 0;
+    s_ota_top = 0;
+    air_ota_info_t ota;
+    svc_air_get_ota_info(&ota);
+    if (svc_ble_is_connected() && !air_ota_is_busy(ota.status)) {
+        svc_air_request_ota_list();
+    }
+}
+
 static void air_ota_on_key(key_id_t key, key_gesture_t gest)
 {
     (void)gest;
-    if (key == KEY_UP) {
-        s_ota_sel = (s_ota_sel + 2) % 3;
-        svc_buzzer_beep(BEEP_KEY);
-    } else if (key == KEY_DOWN) {
-        s_ota_sel = (s_ota_sel + 1) % 3;
-        svc_buzzer_beep(BEEP_KEY);
-    } else if (key == KEY_OK) {
-        svc_air_send_ota_cmd((uint8_t)s_ota_sel, k_ota_versions[s_ota_sel]);
-        svc_buzzer_beep(BEEP_OK);
-        char msg[28];
-        snprintf(msg, sizeof(msg), "Da gui OTA %s", k_ota_versions[s_ota_sel]);
-        show_toast(msg);
-    } else if (key == KEY_BACK) {
+    if (key == KEY_BACK) {
         svc_buzzer_beep(BEEP_KEY);
         goto_screen(SCR_SMART_AIR);
+        return;
+    }
+
+    air_ota_info_t ota;
+    svc_air_get_ota_info(&ota);
+    if (air_ota_is_busy(ota.status)) {
+        return;
+    }
+
+    if (key == KEY_REPEAT) {
+        if (svc_air_request_ota_list()) {
+            svc_buzzer_beep(BEEP_OK);
+            show_toast("Dang tai DS OTA...");
+        } else {
+            svc_buzzer_beep(BEEP_ERR);
+            show_toast("[!] Chua noi BLE");
+        }
+        return;
+    }
+
+    int total = (int)ota.count;
+    if (total <= 0) {
+        if (key == KEY_OK) {
+            svc_buzzer_beep(BEEP_ERR);
+            show_toast(svc_ble_is_connected() ? "Khong co ban OTA" : "[!] Chua noi BLE");
+        }
+        return;
+    }
+    if (s_ota_sel >= total) {
+        s_ota_sel = 0;
+        s_ota_top = 0;
+    }
+
+    if (key == KEY_UP) {
+        s_ota_sel = (s_ota_sel + total - 1) % total;
+        keep_in_view(s_ota_sel, &s_ota_top, 4, total);
+        svc_buzzer_beep(BEEP_KEY);
+    } else if (key == KEY_DOWN) {
+        s_ota_sel = (s_ota_sel + 1) % total;
+        keep_in_view(s_ota_sel, &s_ota_top, 4, total);
+        svc_buzzer_beep(BEEP_KEY);
+    } else if (key == KEY_OK) {
+        if (svc_air_send_ota_cmd((uint8_t)s_ota_sel, ota.versions[s_ota_sel])) {
+            svc_buzzer_beep(BEEP_OK);
+            char msg[28];
+            snprintf(msg, sizeof(msg), "Bat dau OTA %s", ota.versions[s_ota_sel]);
+            show_toast(msg);
+        } else {
+            svc_buzzer_beep(BEEP_ERR);
+            show_toast("[!] Chua noi BLE");
+        }
     }
 }
 
 static void air_ota_render(void)
 {
-    air_state_t st;
-    svc_air_get_state(&st);
+    air_ota_info_t ota;
+    svc_air_get_ota_info(&ota);
     gfx_draw_sys_topbar("OTA AIR", svc_battery_get_pct(),
                         svc_ble_is_connected(), svc_ble_get_rssi_pct());
 
-    const char *hints[3] = { "(Moi)", "(Dang dung)", "(Cu)" };
-    for (int i = 0; i < 3; i++) {
-        char line[26];
-        snprintf(line, sizeof(line), "%s %s", k_ota_versions[i],
-                 (i == (int)st.active_ota_idx) ? "(Dang dung)" : hints[i]);
-        draw_list_row(12 + i * 13, 12, line, NULL, i == s_ota_sel, false);
+    if (air_ota_is_busy(ota.status)) {
+        char line[28];
+        if (ota.target_ver[0] != '\0') {
+            snprintf(line, sizeof(line), "Cap nhat: v%s", ota.target_ver);
+        } else {
+            strlcpy(line, "Dang cap nhat OTA", sizeof(line));
+        }
+        gfx_draw_str_clip(4, 15, GFX_WIDTH - 8, line, true);
+
+        const char *stage = "Dang bat dau...";
+        if (ota.status == OTA_ST_DOWNLOADING) {
+            snprintf(line, sizeof(line), "Dang tai: %u%%", (unsigned)ota.progress);
+            stage = line;
+        } else if (ota.status == OTA_ST_VERIFYING) {
+            stage = "Xac thuc SHA256...";
+        } else if (ota.status == OTA_ST_REBOOTING) {
+            stage = "Khoi dong lai S3...";
+        }
+        gfx_draw_str_clip(4, 29, GFX_WIDTH - 8, stage, true);
+
+        /* Progress bar */
+        const int bx = 6, by = 45, bw = GFX_WIDTH - 12, bh = 10;
+        gfx_rect(bx, by, bw, bh, true);
+        int fill = ((bw - 4) * (int)ota.progress) / 100;
+        if (fill > 0) {
+            gfx_fill_rect(bx + 2, by + 2, fill, bh - 4, true);
+        }
+        return;
     }
-    gfx_draw_str(3, 53, "[i] Chi gui lenh BLE", true);
+
+    if (!svc_ble_is_connected()) {
+        gfx_draw_str_center(GFX_WIDTH / 2, 30, "Chua noi BLE S3", true);
+        return;
+    }
+
+    if (ota.status == OTA_ST_LOADING && ota.count == 0) {
+        gfx_draw_str_center(GFX_WIDTH / 2, 30, "Dang tai DS OTA...", true);
+        return;
+    }
+
+    int total = (int)ota.count;
+    if (total == 0) {
+        char cur[26];
+        snprintf(cur, sizeof(cur), "Hien tai: v%s", ota.cur_ver);
+        gfx_draw_str_center(GFX_WIDTH / 2, 22, cur, true);
+        gfx_draw_str_center(GFX_WIDTH / 2, 38, "Khong co ban OTA", true);
+        return;
+    }
+
+    if (s_ota_sel >= total) {
+        s_ota_sel = 0;
+        s_ota_top = 0;
+    }
+    for (int r = 0; r < 4; r++) {
+        int idx = s_ota_top + r;
+        if (idx >= total) {
+            break;
+        }
+        char left[16];
+        snprintf(left, sizeof(left), "v%s", ota.versions[idx]);
+        const char *tag = (strcmp(ota.versions[idx], ota.cur_ver) == 0) ? "[NOW]" : NULL;
+        draw_list_row(12 + r * 13, 12, left, tag, idx == s_ota_sel, total > 4);
+    }
+    gfx_draw_scrollbar(12, 52, total, 4, s_ota_top);
 }
 
 /* ================= 6. SCR_IR_LIST ================= */
@@ -1476,7 +1586,7 @@ static const screen_ops_t k_screens[SCR_COUNT] = {
     [SCR_MENU]          = { NULL,             menu_on_key,          NULL,              menu_render          },
     [SCR_SMART_AIR]     = { NULL,             air_on_key,           NULL,              air_render           },
     [SCR_AIR_SENSOR]    = { NULL,             air_sensor_on_key,    NULL,              air_sensor_render    },
-    [SCR_AIR_OTA]       = { NULL,             air_ota_on_key,       NULL,              air_ota_render       },
+    [SCR_AIR_OTA]       = { air_ota_on_enter, air_ota_on_key,       NULL,              air_ota_render       },
     [SCR_IR_LIST]       = { NULL,             ir_list_on_key,       NULL,              ir_list_render       },
     [SCR_IR_DEV]        = { NULL,             ir_dev_on_key,        NULL,              ir_dev_render        },
     [SCR_IR_LEARN_LIST] = { NULL,             ir_learn_list_on_key, NULL,              ir_learn_list_render },
@@ -1533,9 +1643,46 @@ void ui_manager_handle_event(const app_event_t *evt)
         return;
     }
 
+    if (evt->type == EVT_AIR_OTA_UPDATE) {
+        ota_status_t st = (ota_status_t)evt->data.ota.status;
+        if (st == OTA_ST_SUCCESS || st == OTA_ST_FAILED) {
+            s_idle_s = 0;
+            if (!s_display_on) {
+                s_display_on = true;
+                display_sh1106_set_power(true);
+            }
+            if (st == OTA_ST_SUCCESS) {
+                svc_buzzer_beep(BEEP_LEARN_OK);
+                show_toast("OTA Thanh cong!");
+            } else {
+                svc_buzzer_beep(BEEP_ERR);
+                const char *err_msg = "OTA That bai!";
+                switch ((ota_err_t)evt->data.ota.err_code) {
+                case OTA_ERR_OFFLINE:   err_msg = "OTA Loi: S3 offline"; break;
+                case OTA_ERR_BUSY:      err_msg = "OTA Loi: Dang ban";   break;
+                case OTA_ERR_NOT_FOUND: err_msg = "OTA Loi: Khong thay"; break;
+                case OTA_ERR_SHA256:    err_msg = "OTA Loi: Sai SHA256"; break;
+                case OTA_ERR_ROLLBACK:  err_msg = "OTA Loi: Rollback";   break;
+                case OTA_ERR_TIMEOUT:   err_msg = "OTA Loi: Timeout";    break;
+                default: break;
+                }
+                show_toast(err_msg);
+            }
+            svc_air_ack_ota_result();
+        }
+    }
+
     if (evt->type == EVT_TICK_1S) {
         uint32_t limit = k_timeout_secs[s_settings.screen_timeout];
-        if (s_display_on && limit > 0 && s_screen != SCR_IR_CAP) {
+        bool keep_awake = (s_screen == SCR_IR_CAP);
+        if (s_screen == SCR_AIR_OTA) {
+            air_ota_info_t ota;
+            svc_air_get_ota_info(&ota);
+            if (air_ota_is_busy(ota.status)) {
+                keep_awake = true;
+            }
+        }
+        if (s_display_on && limit > 0 && !keep_awake) {
             s_idle_s++;
             if (s_idle_s >= limit) {
                 s_display_on = false;

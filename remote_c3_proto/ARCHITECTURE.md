@@ -68,8 +68,13 @@ remote_c3_proto/
    - Hỗ trợ 4 hãng đặt `const` trong Flash: **`DAIKIN`** (3-section ARC, `288` syms, tự tách khoảng nghỉ `35 ms > 32767 µs`), **`PANASONIC`** (Kaseikyo 2-section, `220` syms), **`GREE`** (`70` syms), **`LG`** (28-bit MSB, `30` syms).
    - Mục `Dieu hoa` tách rõ 3 nhánh: `1. Learn` (khởi đầu trống cho nút lạ), `2. Dieu khien AC` (`LEFT`/`RIGHT` chọn hãng hoặc chọn Mode/Gió/Swing rồi nhấn `OK` gửi), và `3. Nut tu hoc` (phát các nút lạ tự học).
    - Unit test chạy trên máy chủ Linux: `tests/test_ac_encoder.c`.
-3. **BLE Smart-Air (`ble_service.c`)**:
-   - NimBLE Central kết nối `Smart-Air-S3` (interval `15–20 ms`, optimistic UI + `s_inflight_cmds`, poll RSSI 5s, tự quét lại khi mất kết nối).
+3. **BLE Smart-Air & OTA 2 chiều (`ble_service.c`)**:
+   - NimBLE Central kết nối `Smart-Air-S3` (`ATT MTU = 256 B`, interval `15–20 ms`, `slave latency = 4` giúp nhường 80% radio 2.4 GHz cho Wi-Fi S3 khi rảnh nhưng vẫn phản hồi 15 ms khi bấm nút, optimistic UI + `s_inflight_cmds`, poll RSSI 5s, tự quét lại khi mất kết nối).
+   - 4 GATT Characteristics dưới Service `a7e10100-...`:
+     - `a7e10101` (`CTRL_CMD`, Write/WriteNoRsp): relay, sync, `0x05` tải danh sách OTA, `0x06` kích OTA, `0x07` xác nhận kết quả OTA.
+     - `a7e10102` (`STATE_SYNC`, Read | Notify): trạng thái 3 relay + mode.
+     - `a7e10103` (`TELEMETRY`, Read | Notify): nhiệt độ, độ ẩm, CO, NO2.
+     - `a7e10104` (`OTA_INFO`, Read | Notify, `88 byte`): phiên bản S3 đang chạy, danh sách tối đa 6 bản `.bin` từ server, tiến độ `0–100%`, và kết quả `SUCCESS`/`FAILED` xác thực sau khi S3 reboot.
    - Giữ `CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y` + `CONFIG_BT_NIMBLE_GATT_SERVER=y` do NimBLE v5.4 bảo vệ `BLE_ATT_OP_NOTIFY_REQ` dưới `MYNEWT_VAL(BLE_GATTS)`.
    - Đồng bộ 3 chiều realtime với hệ thống `aiot-edge` (ESP32-S3 + Fastify/EMQX + Flutter App).
 
