@@ -28,6 +28,7 @@ static app_settings_t s_settings = {
 
 #if !CONFIG_REMOTE_ENABLE_BLE_REAL
 static air_state_t s_air = {
+    .mode_on = true,
     .relay = { false, false, false },
     .temp_c = 27.4f,
     .hum_pct = 62.0f,
@@ -292,10 +293,25 @@ uint8_t svc_ble_get_devices(ble_dev_t *out, uint8_t max_count)
 }
 
 /* ================= Smart-Air ================= */
+bool svc_air_set_mode(bool on)
+{
+    s_air.mode_on = on;
+    if (!on) {
+        s_air.relay[0] = false;
+        s_air.relay[1] = false;
+        s_air.relay[2] = false;
+    }
+    ESP_LOGI(TAG, "Mock Air Kit mode -> %s", on ? "ON" : "OFF");
+    return true;
+}
+
 bool svc_air_set_relay(uint8_t idx, bool on)
 {
     if (idx >= 3) {
         return false;
+    }
+    if (on) {
+        s_air.mode_on = true;
     }
     s_air.relay[idx] = on;
     ESP_LOGI(TAG, "Mock Air Relay R%u -> %s", (unsigned)(idx + 1), on ? "ON" : "OFF");

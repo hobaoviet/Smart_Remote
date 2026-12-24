@@ -27,6 +27,7 @@ void svc_ble_disconnect(void);
 uint8_t svc_ble_get_devices(ble_dev_t *out, uint8_t max_count);
 
 /* Smart-Air */
+bool svc_air_set_mode(bool on);
 bool svc_air_set_relay(uint8_t idx, bool on);
 bool svc_air_set_all_relays(bool on);
 bool svc_air_request_sync(void);

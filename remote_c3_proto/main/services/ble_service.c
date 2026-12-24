@@ -34,6 +34,7 @@
 #define CMD_SET_RELAY           0x01
 #define CMD_SET_ALL_RELAYS      0x02
 #define CMD_REQUEST_SYNC        0x03
+#define CMD_SET_DEVICE_MODE     0x04
 #define CMD_OTA_REFRESH         0x05
 #define CMD_OTA_START           0x06
 #define CMD_OTA_ACK_RESULT      0x07
@@ -128,6 +129,7 @@ static ble_dev_t s_ble_devs[MAX_BLE_DEVICES] = {
 static uint8_t s_ble_count = 2;
 
 static air_state_t s_air = {
+    .mode_on = true,
     .relay = { false, false, false },
     .temp_c = 0.0f,
     .hum_pct = 0.0f,
@@ -258,6 +260,7 @@ static void apply_state_pkt(const ble_state_pkt_t *pkt)
     bool r0 = ((pkt->relay_mask & 0x01U) != 0);
     bool r1 = ((pkt->relay_mask & 0x02U) != 0);
     bool r2 = ((pkt->relay_mask & 0x04U) != 0);
+    bool mode_on = ((pkt->flags & 0x01U) != 0);
     int64_t now_us = esp_timer_get_time();
     bool apply = true;
 
@@ -272,6 +275,7 @@ static void apply_state_pkt(const ble_state_pkt_t *pkt)
         }
     }
     if (apply) {
+        s_air.mode_on = mode_on;
         s_air.relay[0] = r0;
         s_air.relay[1] = r1;
         s_air.relay[2] = r2;
@@ -279,7 +283,7 @@ static void apply_state_pkt(const ble_state_pkt_t *pkt)
     portEXIT_CRITICAL(&s_lock);
 
     ESP_LOGI(TAG, "STATE_SYNC: R1=%d R2=%d R3=%d mode=%d seq=%u",
-             r0, r1, r2, (pkt->flags & 0x01U) ? 1 : 0, (unsigned)pkt->seq);
+             r0, r1, r2, mode_on ? 1 : 0, (unsigned)pkt->seq);
 
     if (apply) {
         app_event_t evt = { .type = EVT_AIR_TELEMETRY };
@@ -999,6 +1003,27 @@ uint8_t svc_ble_get_devices(ble_dev_t *out, uint8_t max_count)
     return n;
 }
 
+bool svc_air_set_mode(bool on)
+{
+    if (!send_ctrl_cmd(CMD_SET_DEVICE_MODE, on ? 0x01U : 0x00U)) {
+        return false;
+    }
+    int64_t deadline = esp_timer_get_time() + BLE_INFLIGHT_TIMEOUT_US;
+    portENTER_CRITICAL(&s_lock);
+    s_air.mode_on = on;
+    if (!on) {
+        s_air.relay[0] = false;
+        s_air.relay[1] = false;
+        s_air.relay[2] = false;
+    }
+    if (s_inflight_cmds < 16) {
+        s_inflight_cmds++;
+    }
+    s_inflight_deadline_us = deadline;
+    portEXIT_CRITICAL(&s_lock);
+    return true;
+}
+
 bool svc_air_set_relay(uint8_t idx, bool on)
 {
     if (idx >= 3) {
@@ -1012,6 +1037,9 @@ bool svc_air_set_relay(uint8_t idx, bool on)
      * reconciled authoritatively by S3 STATE_SYNC notify. */
     int64_t deadline = esp_timer_get_time() + BLE_INFLIGHT_TIMEOUT_US;
     portENTER_CRITICAL(&s_lock);
+    if (on) {
+        s_air.mode_on = true;
+    }
     s_air.relay[idx] = on;
     if (s_inflight_cmds < 16) {
         s_inflight_cmds++;
@@ -1028,6 +1056,9 @@ bool svc_air_set_all_relays(bool on)
     }
     int64_t deadline = esp_timer_get_time() + BLE_INFLIGHT_TIMEOUT_US;
     portENTER_CRITICAL(&s_lock);
+    if (on) {
+        s_air.mode_on = true;
+    }
     s_air.relay[0] = on;
     s_air.relay[1] = on;
     s_air.relay[2] = on;

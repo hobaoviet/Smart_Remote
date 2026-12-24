@@ -397,6 +397,8 @@ static void menu_render(void)
 }
 
 /* ================= 3. SCR_SMART_AIR ================= */
+#define AIR_ITEM_COUNT 6
+
 static void air_on_key(key_id_t key, key_gesture_t gest)
 {
     (void)gest;
@@ -404,22 +406,32 @@ static void air_on_key(key_id_t key, key_gesture_t gest)
     svc_air_get_state(&st);
 
     if (key == KEY_UP) {
-        s_air_sel = (s_air_sel + 4) % 5;
-        keep_in_view(s_air_sel, &s_air_top, 4, 5);
+        s_air_sel = (s_air_sel + AIR_ITEM_COUNT - 1) % AIR_ITEM_COUNT;
+        keep_in_view(s_air_sel, &s_air_top, 4, AIR_ITEM_COUNT);
         svc_buzzer_beep(BEEP_KEY);
     } else if (key == KEY_DOWN) {
-        s_air_sel = (s_air_sel + 1) % 5;
-        keep_in_view(s_air_sel, &s_air_top, 4, 5);
+        s_air_sel = (s_air_sel + 1) % AIR_ITEM_COUNT;
+        keep_in_view(s_air_sel, &s_air_top, 4, AIR_ITEM_COUNT);
         svc_buzzer_beep(BEEP_KEY);
     } else if (key == KEY_OK) {
-        if (s_air_sel < 3) {
-            if (svc_air_set_relay((uint8_t)s_air_sel, !st.relay[s_air_sel])) {
+        if (s_air_sel == 0) {
+            bool next_on = !st.mode_on;
+            if (svc_air_set_mode(next_on)) {
+                svc_buzzer_beep(BEEP_OK);
+                show_toast(next_on ? "Da bat Smart-Air" : "Da tat Smart-Air");
+            } else {
+                svc_buzzer_beep(BEEP_ERR);
+                show_toast("[!] Chua noi BLE");
+            }
+        } else if (s_air_sel >= 1 && s_air_sel <= 3) {
+            uint8_t ridx = (uint8_t)(s_air_sel - 1);
+            if (svc_air_set_relay(ridx, !st.relay[ridx])) {
                 svc_buzzer_beep(BEEP_OK);
             } else {
                 svc_buzzer_beep(BEEP_ERR);
                 show_toast("[!] Chua noi BLE");
             }
-        } else if (s_air_sel == 3) {
+        } else if (s_air_sel == 4) {
             svc_buzzer_beep(BEEP_OK);
             goto_screen(SCR_AIR_SENSOR);
         } else {
@@ -456,21 +468,23 @@ static void air_render(void)
     gfx_draw_sys_topbar("SMART-AIR", svc_battery_get_pct(),
                         svc_ble_is_connected(), svc_ble_get_rssi_pct());
 
-    const char *labels[5] = {
-        "R1: Quat", "R2: Loc KK", "R3: Tao am", "Xem chi so >", "Phien ban OTA >"
+    const char *labels[AIR_ITEM_COUNT] = {
+        "Nguon Kit", "R1: Quat", "R2: Loc KK", "R3: Tao am", "Xem chi so >", "Phien ban OTA >"
     };
     for (int r = 0; r < 4; r++) {
         int idx = s_air_top + r;
-        if (idx >= 5) {
+        if (idx >= AIR_ITEM_COUNT) {
             break;
         }
         const char *tag = NULL;
-        if (idx < 3) {
-            tag = st.relay[idx] ? "[ON]" : "[OFF]";
+        if (idx == 0) {
+            tag = st.mode_on ? "[ON]" : "[OFF]";
+        } else if (idx >= 1 && idx <= 3) {
+            tag = st.relay[idx - 1] ? "[ON]" : "[OFF]";
         }
         draw_list_row(12 + r * 13, 12, labels[idx], tag, idx == s_air_sel, true);
     }
-    gfx_draw_scrollbar(12, 52, 5, 4, s_air_top);
+    gfx_draw_scrollbar(12, 52, AIR_ITEM_COUNT, 4, s_air_top);
 }
 
 /* ================= 4. SCR_AIR_SENSOR ================= */

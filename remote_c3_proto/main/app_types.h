@@ -149,6 +149,7 @@ typedef struct {
 } air_ota_info_t;
 
 typedef struct {
+    bool mode_on;           /* Smart-Air kit master power (device_mode) */
     bool relay[3];          /* R1=Quat, R2=Loc KK, R3=Tao am */
     float temp_c;
     float hum_pct;
