@@ -18,6 +18,7 @@
 #include "board_config.h"
 #include "app_types.h"
 #include "app_services.h"
+#include "services/hw_misc.h"
 #include "services/nvs_store.h"
 
 #define TAG                     "NVS_STORE"
@@ -28,9 +29,6 @@
 #define NVS_META_MAGIC          0x53523201U
 #define NVS_META_VERSION        1U
 #define NVS_CFG_SAVE_DELAY_US   (500 * 1000LL)  /* 500 ms deferred Flash write */
-
-/* External hook in services_mock.c to silence active buzzer immediately */
-extern void svc_buzzer_stop(void);
 
 typedef struct {
     uint32_t magic;

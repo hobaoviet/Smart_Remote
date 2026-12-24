@@ -34,11 +34,11 @@
 #define MATRIX_COL_2_GPIO       GPIO_NUM_1
 #define MATRIX_COL_3_GPIO       GPIO_NUM_3
 
-/* ================= Reserved Peripherals (NOT initialized in Phase 1 mock) ================= */
+/* ================= IR, Buzzer & Battery Peripherals ================= */
 #define IR_TX_GPIO              GPIO_NUM_6
 #define IR_RX_GPIO              GPIO_NUM_7
 #define BUZZER_GPIO             GPIO_NUM_10
-#define BAT_ADC_GPIO            GPIO_NUM_4
+#define BAT_ADC_GPIO            GPIO_NUM_4      /* ADC1_CH4 (reserved until PCB divider populated) */
 
 /* ================= Timing Constants ================= */
 #define DEBOUNCE_MS             25

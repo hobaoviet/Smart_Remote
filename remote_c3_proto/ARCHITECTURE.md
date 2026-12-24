@@ -1,16 +1,17 @@
-# SmartRemote-V2 (`remote_c3_proto`) — Phase 1 Architecture
+# SmartRemote-V2 (`remote_c3_proto`) — Firmware Architecture
 
 ## 1. Phần cứng & Sơ đồ chân (`main/board_config.h`)
-Board: **ESP32-C3 SuperMini** trên mạch **Remote_v2** (Flash 4 MB DIO, Console `USB_SERIAL_JTAG`).
+Board: **ESP32-C3 SuperMini** trên mạch **Remote_v2** (Flash 4 MB DIO, phân vùng tùy chỉnh `partitions.csv`: `128 KB NVS` + `1.5 MB factory`, Console `USB_SERIAL_JTAG`).
 
-| Ngoại vi | Tín hiệu | GPIO | Ghi chú |
+| Ngoại vi | Tín hiệu | GPIO | Trạng thái & Ghi chú |
 | :--- | :--- | :--- | :--- |
-| **OLED 1.3" SH1106** | `SDA` / `SCL` | `GPIO8` / `GPIO2` | I2C 400 kHz, addr `0x3C`, `col_offset = 2` (driver xử lý nội bộ), `reset = -1`. Strapping pins giữ `HIGH` nhờ pull-up I2C. |
-| **Matrix 3×3** (không diode) | `ROW_1/2/3` | `GPIO5` / `GPIO20` / `GPIO21` | Quét từng hàng kéo `LOW`, 2 hàng còn lại Hi-Z `INPUT` tránh chập; `GPIO20/21` rảnh do dùng USB Serial/JTAG. |
-| **Matrix 3×3** (kéo lên 100 kΩ) | `COL_1/2/3` | `GPIO0` / `GPIO1` / `GPIO3` | Chỉ chấp nhận đúng 1 phím nhấn (anti-ghosting). |
-| **IR (dự phòng Phase 2–3)** | `IR_TX` / `IR_RX` | `GPIO6` / `GPIO7` | Chưa init ở Phase 1 mock. |
-| **Buzzer (dự phòng Phase 4)** | `BUZZER` | `GPIO10` | Active buzzer (NPN S8050, active-high). Chưa init ở Phase 1 mock. |
-| **Pin LiPo (dự phòng Phase 4)** | `BAT_ADC` | `GPIO4` | ADC1_CH4. Hiện `svc_battery_get_pct()` trả `-1` (`--%`). |
+| **OLED 1.3" SH1106** | `SDA` / `SCL` | `GPIO8` / `GPIO2` | Đã chạy thật. I2C 400 kHz, addr `0x3C`, `col_offset = 2`, `reset = -1`. Pull-up I2C giữ strapping `HIGH`. |
+| **Matrix 3×3** (không diode) | `ROW_1/2/3` | `GPIO5` / `GPIO20` / `GPIO21` | Đã chạy thật. Quét từng hàng kéo `LOW`, 2 hàng còn lại Hi-Z `INPUT` tránh chập; `GPIO20/21` rảnh nhờ USB Serial/JTAG. |
+| **Matrix 3×3** (pull-up 100 kΩ) | `COL_1/2/3` | `GPIO0` / `GPIO1` / `GPIO3` | Chỉ chấp nhận đúng 1 phím đơn (anti-ghosting). Phản hồi tức thì khi nhấn xuống (trừ `KEY_OK` tại `SCR_CONFIRM` cần giữ `>= 600 ms`). |
+| **IR Phát (38 kHz)** | `IR_TX` | `GPIO6` | Đã chạy thật (RMT v5 TX, 38 kHz, 33% duty, mức nghỉ `LOW`, lái `TSAL6200` qua `220 Ω` → `S8050`). |
+| **IR Thu (`VS1838B`)** | `IR_RX` | `GPIO7` | Đã chạy thật (RMT v5 RX, active-low, chỉ bật khi vào `SCR_IR_CAP`, guard chống self-echo `15 ms`). |
+| **Buzzer chủ động** | `BUZZER` | `GPIO10` | Đã chạy thật (`hw_misc.c`, non-blocking `esp_timer`, lái qua `1 kΩ` → `S8050`, mức nghỉ `LOW`). |
+| **Pin LiPo (chờ PCB)** | `BAT_ADC` | `GPIO4` | Dự phòng `ADC1_CH4`. Hiện `svc_battery_get_pct()` trả `-1` (`--%`) cho đến khi gắn cầu phân áp pin. |
 
 **Mapping ma trận 3×3:**
 - Row 1: `KEY_PWR`, `KEY_UP`, `KEY_BACK`
@@ -19,42 +20,65 @@ Board: **ESP32-C3 SuperMini** trên mạch **Remote_v2** (Flash 4 MB DIO, Consol
 
 **Timing constants:** `DEBOUNCE_MS=25`, `LONG_PRESS_MS=600`, `TOAST_MS=1500`, `IR_CAP_TIMEOUT_S=10`, `TX_FLASH_MS=150`.
 
-## 2. Cây thư mục Phase 1 (Ports & Adapters + Event Queue)
+## 2. Cấu trúc module (Ports & Adapters + Event Queue)
 ```text
-remote_c3_proto/main/
-├── Kconfig.projbuild          # CONFIG_REMOTE_USE_MOCK_SERVICES (default y)
-├── CMakeLists.txt
-├── board_config.h             # Nguồn duy nhất GPIO, I2C, SH1106, timing
-├── app_types.h                # Enum/struct cho 18 màn, 9 phím, AC, IR, BLE, settings
-├── app_events.h               # app_event_t union + g_app_evt_queue + app_post_event()
-├── app_services.h             # Interface thuần C (KHÔNG lộ RMT/NimBLE/NVS)
-├── main.c                     # Init NVS, queue, svc_init(), task_ui, task_input
-├── input/
-│   ├── keypad_matrix.h
-│   └── keypad_matrix.c        # task_input: quét 3×3 active-low, debounce 25ms, long 600ms
-├── services/
-│   ├── ir_ac_encoder.h        # Hợp đồng encoder AC table-driven (Phase 3)
-│   └── services_mock.c        # Mock đầy đủ dưới CONFIG_REMOTE_USE_MOCK_SERVICES
-└── ui/
-    ├── display_sh1106.h/.c    # Adapter SH1106 + LVGL 8.4 indexed 1-bit canvas (1032 B)
-    ├── ui_gfx.h/.c            # 1-bit framebuffer 128×64 (1024 B SRAM), font 4×6 ASCII
-    ├── font_4x6.h             # Font ASCII 0x20..0x7E (const Flash)
-    ├── logo_ute.h             # Logo HCM-UTE 40×40 1-bit (const Flash)
-    └── ui_manager.h/.c        # Đủ 18 màn, bảng k_screens[] const trong Flash, sleep/wake
+remote_c3_proto/
+├── partitions.csv                 # 128 KB NVS (0x9000) + 1.5 MB factory (0x30000)
+├── sdkconfig.defaults             # Production flags: MOCK=n, IR_NVS=y, IR_AC=y, BLE=y
+└── main/
+    ├── Kconfig.projbuild          # Cờ bật/tắt từng service thật hoặc mock fallback
+    ├── CMakeLists.txt
+    ├── board_config.h             # Nguồn duy nhất GPIO, I2C, SH1106, timing
+    ├── app_types.h                # Enum/struct cho 18 màn, 9 phím, AC, IR, BLE, settings
+    ├── app_events.h               # app_event_t union + g_app_evt_queue + app_post_event()
+    ├── app_services.h             # Interface thuần C (KHÔNG lộ RMT/NimBLE/NVS cho UI)
+    ├── main.c                     # Init NVS, queue, svc_init(), task_ui, task_input
+    ├── input/
+    │   ├── keypad_matrix.h
+    │   └── keypad_matrix.c        # task_input: quét 3×3 active-low, debounce 25 ms, long 600 ms
+    ├── services/
+    │   ├── hw_misc.h/.c           # svc_init(), 1 Hz system tick, GPIO10 buzzer, BAT_ADC hook
+    │   ├── nvs_store.h/.c         # Namespace "sr_v2": settings, ir_meta, ac_st (deferred 500 ms), w<id> blobs
+    │   ├── ir_service.h/.c        # task_ir: sở hữu độc quyền RMT v5 TX/RX + buffer tĩnh 512 symbols
+    │   ├── ir_ac_encoder.h/.c     # Bộ mã hóa AC table-driven 4 hãng (DAIKIN, PANASONIC, GREE, LG)
+    │   ├── ble_service.h/.c       # NimBLE Central kết nối Smart-Air-S3 (3 relay + telemetry realtime)
+    │   └── services_mock.c        # Mock fallback tùy chọn (chỉ biên dịch khi CONFIG_REMOTE_USE_MOCK_SERVICES=y)
+    └── ui/
+        ├── display_sh1106.h/.c    # Adapter SH1106 + LVGL 8.4 indexed 1-bit canvas
+        ├── ui_gfx.h/.c            # 1-bit framebuffer 128×64 (1024 B SRAM), font 5×8 rõ nét
+        ├── font_5x8.h             # Font ASCII 0x20..0x7E (const Flash)
+        ├── logo_ute.h             # Logo HCM-UTE 40×40 1-bit (const Flash)
+        └── ui_manager.h/.c        # Đủ 18 màn, bảng k_screens[] const trong Flash, sleep/wake
 ```
 
 ## 3. Ranh giới luồng & an toàn tài nguyên
-- **`task_ui`** là chủ sở hữu **duy nhất** của `display_sh1106` và `ui_manager`.
-- **`task_input`** chỉ quét ma trận và đẩy `EVT_KEY` vào `g_app_evt_queue` (không chạm OLED/NVS).
-- **`main/ui/`** không bao giờ `#include` `driver/rmt_*`, `nimble/*`, `host/ble_*`, hay `nvs_flash.h`.
-- Không vẽ footer hint bar trên bất kỳ màn hình nào; dùng toàn bộ 64 px cho nội dung.
-- `screen_timeout` gửi `0xAE` (tắt) / `0xAF` (bật) và **nuốt phím đánh thức đầu tiên**.
+- **`task_ui`** (prio 5, stack 6 KB) là chủ sở hữu **duy nhất** của `display_sh1106` và `ui_manager`.
+- **`task_input`** (prio 6, stack 2.5 KB) chỉ quét ma trận 3×3 và đẩy `EVT_KEY` vào `g_app_evt_queue`.
+- **`task_ir`** (prio 6, stack 3.5 KB) là chủ sở hữu **duy nhất** của RMT TX/RX và 1 buffer tĩnh `s_ir_buf[512]` (`2 KB` DRAM).
+  - Trong lúc phát TX, RX luôn tắt; khi phát xong chờ `rmt_tx_wait_all_done(chan, timeout_ms)` (đơn vị `ms` trực tiếp) và giữ guard `15 ms` trước khi mở lại RX.
+  - Callback `on_rmt_rx_done` (IRAM ISR) chỉ đẩy metadata vào `s_rx_queue`, tuyệt đối không log hay ghi NVS trong ISR.
+- **`main/ui/`** tuyệt đối không `#include` `driver/rmt_*`, `nimble/*`, `host/ble_*`, `nvs_flash.h`, hay `ir_ac_encoder.h`.
+- Không vẽ footer hint bar trên bất kỳ màn hình nào; `screen_timeout` gửi `0xAE`/`0xAF` và nuốt phím đánh thức đầu tiên.
 
-## 4. Hướng dẫn thay Mock ở Phase 2–4 (không sửa `main/ui/`)
-1. Tắt `CONFIG_REMOTE_USE_MOCK_SERVICES` trong `sdkconfig.defaults` / `menuconfig` và bổ sung các file thật vào `main/CMakeLists.txt`:
-   - **`services/nvs_store.c`**: cài đặt `svc_settings_*`, lưu/đọc slot IR (`offsetof` tránh struct padding, check bounds `count <= MAX_IR_SYMS`) với debounce ghi Flash.
-   - **`services/ir_service.c`** (tái sử dụng RMT v5 từ `ir_test_c3/main/main.c`): chạy `task_ir` sở hữu **duy nhất** `tx_chan`, `rx_chan` và 1 buffer tĩnh `512` symbols; chống self-echo (`rmt_disable` -> `xQueueReset` -> `rmt_transmit` -> chờ `15 ms` -> `rmt_enable`); đẩy `EVT_IR_CAP_DONE`, `EVT_IR_CAP_TIMEOUT`, `EVT_IR_TX_DONE` vào `g_app_evt_queue`.
-   - **`services/ir_ac_encoder.c`** (Phase 3): hiện thực `ir_encode_generic()` theo `ir_ac_encoder.h`; tách mọi khoảng nghỉ `frame_gap_us > 32767 us` thành nhiều symbol space nối tiếp cho RMT 1 MHz (15-bit duration).
-   - **`services/ble_service.c`** (Phase 4): chuyển logic NimBLE Central từ `ble_client.c` cũ (giữ `CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y` + `CONFIG_BT_NIMBLE_GATT_SERVER=y` trên ESP-IDF v5.4 để nhận `BLE_ATT_OP_NOTIFY_REQ`); đẩy `EVT_BLE_STATE`, `EVT_BLE_SCAN_DONE`, `EVT_AIR_TELEMETRY` vào `g_app_evt_queue`.
-   - **`services/hw_misc.c`**: hiện thực `svc_buzzer_beep()` trên `GPIO10` và `svc_battery_get_pct()` qua `esp_adc/adc_oneshot.h` trên `GPIO4` (đẩy `EVT_BAT_UPDATE`).
-2. Giữ nguyên chữ ký hàm trong `main/app_services.h` — toàn bộ 18 màn hình trong `main/ui/` tự động chạy với phần cứng thật mà không cần chỉnh sửa.
+## 4. Các giao thức & đặc tả tích hợp
+1. **IR Học sóng thô (`ir_service.c` + `nvs_store.c`)**:
+   - Đảo mức `VS1838B` (active-low) → `S8050` (active-high), ép symbol cuối `level1 = 0, duration1 = 0`.
+   - Tối đa `256` symbols/slot (`1028 B` blob), dùng `offsetof()` + kiểm tra kích thước chặt khi đọc/ghi NVS.
+2. **IR Điều hòa (`ir_ac_encoder.c`)**:
+   - Hỗ trợ 4 hãng đặt `const` trong Flash: **`DAIKIN`** (3-section ARC, `288` syms, tự tách khoảng nghỉ `35 ms > 32767 µs`), **`PANASONIC`** (Kaseikyo 2-section, `220` syms), **`GREE`** (`70` syms), **`LG`** (28-bit MSB, `30` syms).
+   - Mục `Dieu hoa` tách rõ 3 nhánh: `1. Learn` (khởi đầu trống cho nút lạ), `2. Dieu khien AC` (`LEFT`/`RIGHT` chọn hãng hoặc chọn Mode/Gió/Swing rồi nhấn `OK` gửi), và `3. Nut tu hoc` (phát các nút lạ tự học).
+   - Unit test chạy trên máy chủ Linux: `tests/test_ac_encoder.c`.
+3. **BLE Smart-Air (`ble_service.c`)**:
+   - NimBLE Central kết nối `Smart-Air-S3` (interval `15–20 ms`, optimistic UI + `s_inflight_cmds`, poll RSSI 5s, tự quét lại khi mất kết nối).
+   - Giữ `CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y` + `CONFIG_BT_NIMBLE_GATT_SERVER=y` do NimBLE v5.4 bảo vệ `BLE_ATT_OP_NOTIFY_REQ` dưới `MYNEWT_VAL(BLE_GATTS)`.
+   - Đồng bộ 3 chiều realtime với hệ thống `aiot-edge` (ESP32-S3 + Fastify/EMQX + Flutter App).
+
+## 5. Cờ Kconfig & mở rộng tiếp theo
+- Mặc định release (`sdkconfig.defaults`):
+  - `CONFIG_REMOTE_USE_MOCK_SERVICES=n`
+  - `CONFIG_REMOTE_ENABLE_IR_NVS_REAL=y`
+  - `CONFIG_REMOTE_ENABLE_IR_AC_REAL=y`
+  - `CONFIG_REMOTE_ENABLE_BLE_REAL=y`
+- **Mở rộng khi hoàn thiện PCB:**
+  - `BAT_ADC` (`GPIO4`): bổ sung đọc `esp_adc/adc_oneshot.h` trong `services/hw_misc.c` (thay giá trị trả `-1` của `svc_battery_get_pct()` và đẩy `EVT_BAT_UPDATE`).
+  - Hãng điều hòa mới: thêm 1 entry `ac_proto_desc_t` vào `k_ac_protos[]` trong `services/ir_ac_encoder.c` mà không cần sửa UI.
