@@ -1,11 +1,20 @@
 menu "SmartRemote-V2 Configuration"
 
     config REMOTE_USE_MOCK_SERVICES
-        bool "Use Mock Services for IR/AC/Battery/Settings (Phase 1)"
+        bool "Enable core service host + remaining Phase 1/3 stubs (Buzzer, AC, Battery)"
         default y
         help
-            Enable mock implementations of IR, AC, Battery, and Settings in
-            main/services/services_mock.c.
+            Enable core service host (1s tick, GPIO10 buzzer, battery stub, AC stub)
+            in main/services/services_mock.c, plus mock fallbacks when real modules
+            below are disabled.
+
+    config REMOTE_ENABLE_IR_NVS_REAL
+        bool "Enable real IR RMT v5 (GPIO6/7) and NVS persistence (Phase 2)"
+        default y
+        help
+            Replace mock IR learning/replay and settings persistence with real
+            ESP-IDF v5 RMT driver (services/ir_service.c) and Flash NVS store
+            (services/nvs_store.c).
 
     config REMOTE_ENABLE_BLE_REAL
         bool "Enable real NimBLE Central client for Smart-Air-S3 (Phase 4)"

@@ -15,16 +15,22 @@
 #include "app_types.h"
 #include "app_events.h"
 #include "app_services.h"
+#if CONFIG_REMOTE_ENABLE_IR_NVS_REAL
+#include "services/nvs_store.h"
+#include "services/ir_service.h"
+#endif
 #if CONFIG_REMOTE_ENABLE_BLE_REAL
 #include "services/ble_service.h"
 #endif
 
 #define TAG "SVC_MOCK"
 
+#if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL
 static app_settings_t s_settings = {
     .buzzer_on = true,
     .screen_timeout = SCR_TO_30S,
 };
+#endif
 
 #if !CONFIG_REMOTE_ENABLE_BLE_REAL
 static air_state_t s_air = {
@@ -55,13 +61,15 @@ static ac_state_t s_ac_state = {
     .proto = "DAIKIN",
 };
 
+#if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL
 static ir_dev_t s_ir_devs[MAX_IR_DEVICES];
 static bool s_capturing = false;
 static uint8_t s_cap_dev = 0;
 static uint8_t s_cap_slot = 0;
+static esp_timer_handle_t s_ir_cap_timer = NULL;
+#endif
 
 static esp_timer_handle_t s_tick_timer = NULL;
-static esp_timer_handle_t s_ir_cap_timer = NULL;
 static esp_timer_handle_t s_ir_tx_timer = NULL;
 static esp_timer_handle_t s_bz_timer = NULL;
 static uint32_t s_uptime_s = 0;
@@ -105,6 +113,16 @@ static void buzzer_start_pattern(uint8_t count, uint32_t on_ms, uint32_t off_ms)
     esp_timer_start_once(s_bz_timer, s_bz_on_us);
 }
 
+void svc_buzzer_stop(void)
+{
+    if (s_bz_timer != NULL) {
+        esp_timer_stop(s_bz_timer);
+    }
+    s_bz_pulses_left = 0;
+    s_bz_level = false;
+    gpio_set_level(BUZZER_GPIO, 0);
+}
+
 static const char *beep_name(beep_type_t type)
 {
     switch (type) {
@@ -119,6 +137,7 @@ static const char *beep_name(beep_type_t type)
     }
 }
 
+#if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL
 static bool is_bindable_key(key_id_t key)
 {
     return (key == KEY_PWR || key == KEY_UP || key == KEY_LEFT ||
@@ -169,6 +188,7 @@ static void init_mock_ir_devices(void)
     s_ir_devs[3].slots[0] = (ir_slot_t){ .label = "LED 1", .bound_key = KEY_LEFT,  .learned = true };
     s_ir_devs[3].slots[1] = (ir_slot_t){ .label = "LED 2", .bound_key = KEY_RIGHT, .learned = true };
 }
+#endif /* !CONFIG_REMOTE_ENABLE_IR_NVS_REAL */
 
 static void tick_timer_cb(void *arg)
 {
@@ -205,6 +225,7 @@ static void ir_tx_timer_cb(void *arg)
     app_post_event(&evt);
 }
 
+#if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL
 static void ir_cap_timer_cb(void *arg)
 {
     (void)arg;
@@ -227,10 +248,37 @@ static void ir_cap_timer_cb(void *arg)
         app_post_event(&evt);
     }
 }
+#endif
 
 void svc_init(void)
 {
+    gpio_config_t bz_cfg = {
+        .pin_bit_mask = (1ULL << BUZZER_GPIO),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    ESP_ERROR_CHECK(gpio_config(&bz_cfg));
+    ESP_ERROR_CHECK(gpio_set_level(BUZZER_GPIO, 0));
+
+    const esp_timer_create_args_t bz_args = {
+        .callback = buzzer_timer_cb,
+        .name = "svc_buzzer",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&bz_args, &s_bz_timer));
+
+#if CONFIG_REMOTE_ENABLE_IR_NVS_REAL
+    nvs_store_init();
+    ir_service_init();
+#else
     init_mock_ir_devices();
+    const esp_timer_create_args_t cap_args = {
+        .callback = ir_cap_timer_cb,
+        .name = "mock_ir_cap",
+    };
+    ESP_ERROR_CHECK(esp_timer_create(&cap_args, &s_ir_cap_timer));
+#endif
 
     const esp_timer_create_args_t tick_args = {
         .callback = tick_timer_cb,
@@ -249,42 +297,27 @@ void svc_init(void)
     ble_service_init();
 #endif
 
-    const esp_timer_create_args_t cap_args = {
-        .callback = ir_cap_timer_cb,
-        .name = "mock_ir_cap",
-    };
-    ESP_ERROR_CHECK(esp_timer_create(&cap_args, &s_ir_cap_timer));
-
     const esp_timer_create_args_t tx_args = {
         .callback = ir_tx_timer_cb,
         .name = "mock_ir_tx",
     };
     ESP_ERROR_CHECK(esp_timer_create(&tx_args, &s_ir_tx_timer));
 
-    gpio_config_t bz_cfg = {
-        .pin_bit_mask = (1ULL << BUZZER_GPIO),
-        .mode = GPIO_MODE_OUTPUT,
-        .pull_up_en = GPIO_PULLUP_DISABLE,
-        .pull_down_en = GPIO_PULLDOWN_DISABLE,
-        .intr_type = GPIO_INTR_DISABLE,
-    };
-    ESP_ERROR_CHECK(gpio_config(&bz_cfg));
-    ESP_ERROR_CHECK(gpio_set_level(BUZZER_GPIO, 0));
-
-    const esp_timer_create_args_t bz_args = {
-        .callback = buzzer_timer_cb,
-        .name = "mock_buzzer",
-    };
-    ESP_ERROR_CHECK(esp_timer_create(&bz_args, &s_bz_timer));
-
-    ESP_LOGI(TAG, "Mock services initialized (Phase 1, real buzzer on GPIO%d)", BUZZER_GPIO);
+    ESP_LOGI(TAG, "Services initialized (IR_REAL=%d, BLE_REAL=%d, Buzzer=GPIO%d)",
+             CONFIG_REMOTE_ENABLE_IR_NVS_REAL, CONFIG_REMOTE_ENABLE_BLE_REAL, BUZZER_GPIO);
 }
 
 void svc_buzzer_beep(beep_type_t type)
 {
+#if CONFIG_REMOTE_ENABLE_IR_NVS_REAL
+    if (!nvs_store_is_buzzer_on()) {
+        return;
+    }
+#else
     if (!s_settings.buzzer_on) {
         return;
     }
+#endif
     ESP_LOGI(TAG, "BEEP[%s]", beep_name(type));
     switch (type) {
     case BEEP_KEY:         buzzer_start_pattern(1, 25, 0);   break;
@@ -440,7 +473,14 @@ void svc_air_get_state(air_state_t *out)
 }
 #endif /* !CONFIG_REMOTE_ENABLE_BLE_REAL */
 
-/* ================= IR Devices & Learning ================= */
+static void trigger_mock_tx_done(void)
+{
+    esp_timer_stop(s_ir_tx_timer);
+    esp_timer_start_once(s_ir_tx_timer, 120 * 1000);
+}
+
+/* ================= IR Devices & Learning (Mock only when real IR disabled) ================= */
+#if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL
 uint8_t svc_ir_get_dev_count(void)
 {
     return MAX_IR_DEVICES;
@@ -487,12 +527,6 @@ bool svc_ir_is_key_used(uint8_t dev_idx, key_id_t key, int ignore_slot_idx,
         }
     }
     return false;
-}
-
-static void trigger_mock_tx_done(void)
-{
-    esp_timer_stop(s_ir_tx_timer);
-    esp_timer_start_once(s_ir_tx_timer, 120 * 1000);
 }
 
 bool svc_ir_send_slot(uint8_t dev_idx, uint8_t slot_idx)
@@ -638,6 +672,7 @@ bool svc_ir_clear_device(uint8_t dev_idx)
     ESP_LOGI(TAG, "Cleared all learned IR codes for %s", d->short_name);
     return true;
 }
+#endif /* !CONFIG_REMOTE_ENABLE_IR_NVS_REAL */
 
 void svc_ir_get_ac_state(ac_state_t *out)
 {
@@ -666,7 +701,8 @@ bool svc_ir_send_ac_state(const ac_state_t *st)
     return true;
 }
 
-/* ================= Settings ================= */
+/* ================= Settings (Mock only when real NVS disabled) ================= */
+#if !CONFIG_REMOTE_ENABLE_IR_NVS_REAL
 void svc_settings_load(app_settings_t *out)
 {
     if (out != NULL) {
@@ -678,15 +714,13 @@ void svc_settings_save_deferred(const app_settings_t *st)
 {
     if (st != NULL) {
         s_settings = *st;
-        if (!s_settings.buzzer_on && s_bz_timer != NULL) {
-            esp_timer_stop(s_bz_timer);
-            s_bz_pulses_left = 0;
-            s_bz_level = false;
-            gpio_set_level(BUZZER_GPIO, 0);
+        if (!s_settings.buzzer_on) {
+            svc_buzzer_stop();
         }
         ESP_LOGI(TAG, "Settings saved (mock): buzzer=%d timeout=%d",
                  s_settings.buzzer_on, (int)s_settings.screen_timeout);
     }
 }
+#endif /* !CONFIG_REMOTE_ENABLE_IR_NVS_REAL */
 
 #endif /* CONFIG_REMOTE_USE_MOCK_SERVICES */
