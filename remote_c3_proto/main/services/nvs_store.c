@@ -26,6 +26,7 @@
 #define NVS_KEY_CFG             "cfg"
 #define NVS_KEY_META            "ir_meta"
 #define NVS_KEY_AC              "ac_st"
+#define NVS_KEY_ALARM_HIST      "al_hist"
 #define NVS_META_MAGIC          0x53523201U
 #define NVS_META_VERSION        1U
 #define NVS_CFG_SAVE_DELAY_US   (500 * 1000LL)  /* 500 ms deferred Flash write */
@@ -61,6 +62,7 @@ static ac_state_t s_ac_pending = {
     .swing_on = true,
     .proto = "DAIKIN",
 };
+static alarm_hist_t s_alarm_hist = { .count = 0 };
 
 static void make_wave_key(uint16_t wave_id, char out_key[12])
 {
@@ -200,6 +202,20 @@ void nvs_store_init(void)
                 ESP_LOGI(TAG, "Loaded settings from NVS (buzzer=%d timeout=%d)",
                          s_settings.buzzer_on, (int)s_settings.screen_timeout);
             }
+        }
+        alarm_hist_t ah;
+        size_t ah_sz = sizeof(ah);
+        if (nvs_get_blob(h, NVS_KEY_ALARM_HIST, &ah, &ah_sz) == ESP_OK && ah_sz == sizeof(ah)) {
+            if (ah.count > MAX_ALARM_HISTORY) {
+                ah.count = MAX_ALARM_HISTORY;
+            }
+            for (uint8_t i = 0; i < ah.count; i++) {
+                if (ah.items[i].hour > 23) ah.items[i].hour = 0;
+                if (ah.items[i].min  > 59) ah.items[i].min  = 0;
+                if (ah.items[i].sec  > 59) ah.items[i].sec  = 0;
+            }
+            s_alarm_hist = ah;
+            ESP_LOGI(TAG, "Loaded %u alarm history entries from NVS", (unsigned)s_alarm_hist.count);
         }
         nvs_close(h);
     } else {
@@ -571,6 +587,85 @@ void nvs_store_save_ac_state_deferred(const ac_state_t *st)
         esp_timer_stop(s_ac_save_timer);
         esp_timer_start_once(s_ac_save_timer, NVS_CFG_SAVE_DELAY_US);
     }
+}
+
+static void save_alarm_hist_locked(void)
+{
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, NVS_KEY_ALARM_HIST, &s_alarm_hist, sizeof(s_alarm_hist));
+        if (err == ESP_OK) {
+            err = nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Alarm history NVS save failed: %s", esp_err_to_name(err));
+    }
+}
+
+void svc_alarm_hist_load(alarm_hist_t *out)
+{
+    if (out == NULL) {
+        return;
+    }
+    xSemaphoreTake(s_nvs_mutex, portMAX_DELAY);
+    *out = s_alarm_hist;
+    xSemaphoreGive(s_nvs_mutex);
+}
+
+void svc_alarm_hist_add(uint8_t hour, uint8_t min, uint8_t sec)
+{
+    if (hour > 23 || min > 59 || sec > 59) {
+        return;
+    }
+    xSemaphoreTake(s_nvs_mutex, portMAX_DELAY);
+
+    /* Remove duplicate if already present, then insert at front (MRU) */
+    int dup = -1;
+    for (uint8_t i = 0; i < s_alarm_hist.count; i++) {
+        if (s_alarm_hist.items[i].hour == hour &&
+            s_alarm_hist.items[i].min  == min &&
+            s_alarm_hist.items[i].sec  == sec) {
+            dup = (int)i;
+            break;
+        }
+    }
+    if (dup >= 0) {
+        for (int i = dup; i > 0; i--) {
+            s_alarm_hist.items[i] = s_alarm_hist.items[i - 1];
+        }
+    } else {
+        uint8_t new_cnt = (s_alarm_hist.count < MAX_ALARM_HISTORY)
+                        ? (uint8_t)(s_alarm_hist.count + 1U)
+                        : MAX_ALARM_HISTORY;
+        for (int i = (int)new_cnt - 1; i > 0; i--) {
+            s_alarm_hist.items[i] = s_alarm_hist.items[i - 1];
+        }
+        s_alarm_hist.count = new_cnt;
+    }
+    s_alarm_hist.items[0] = (alarm_entry_t){
+        .hour = hour, .min = min, .sec = sec, .reserved = 0
+    };
+    save_alarm_hist_locked();
+    xSemaphoreGive(s_nvs_mutex);
+    ESP_LOGI(TAG, "Saved alarm history %02u:%02u:%02u (total=%u)",
+             (unsigned)hour, (unsigned)min, (unsigned)sec, (unsigned)s_alarm_hist.count);
+}
+
+void svc_alarm_hist_delete(uint8_t idx)
+{
+    xSemaphoreTake(s_nvs_mutex, portMAX_DELAY);
+    if (idx < s_alarm_hist.count) {
+        for (uint8_t i = idx; i + 1U < s_alarm_hist.count; i++) {
+            s_alarm_hist.items[i] = s_alarm_hist.items[i + 1U];
+        }
+        s_alarm_hist.count--;
+        memset(&s_alarm_hist.items[s_alarm_hist.count], 0, sizeof(alarm_entry_t));
+        save_alarm_hist_locked();
+    }
+    xSemaphoreGive(s_nvs_mutex);
 }
 
 #endif /* CONFIG_REMOTE_ENABLE_IR_NVS_REAL */

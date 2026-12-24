@@ -2,7 +2,10 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
+#include <time.h>
 
+#include "freertos/FreeRTOS.h"
 #include "driver/gpio.h"
 #include "esp_err.h"
 #include "esp_log.h"
@@ -30,10 +33,17 @@ extern bool services_mock_is_buzzer_on(void);
 #endif
 
 #define TAG "HW_MISC"
+#define CLOCK_TZ_OFFSET_SEC (7 * 3600) /* Vietnam ICT (UTC+7) */
 
 static esp_timer_handle_t s_tick_timer = NULL;
 static esp_timer_handle_t s_bz_timer = NULL;
 static uint32_t s_uptime_s = 0;
+
+/* Wall-clock mirror synced from Smart-Air-S3 DS3231/SNTP over BLE */
+static portMUX_TYPE s_clock_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool s_clock_synced = false;
+static uint32_t s_clock_base_utc = 0;
+static int64_t s_clock_base_us = 0;
 
 /* Non-blocking active buzzer state (GPIO10 -> 1k -> NPN S8050, active-high) */
 static uint8_t s_bz_pulses_left = 0;
@@ -102,6 +112,70 @@ static void tick_timer_cb(void *arg)
 uint32_t hw_misc_get_uptime_s(void)
 {
     return s_uptime_s;
+}
+
+void svc_clock_set_unix_utc(uint32_t unix_utc)
+{
+    if (unix_utc < 1700000000U) {
+        return;
+    }
+    int64_t now_us = esp_timer_get_time();
+    bool first = false;
+    portENTER_CRITICAL(&s_clock_lock);
+    first = !s_clock_synced;
+    s_clock_synced = true;
+    s_clock_base_utc = unix_utc;
+    s_clock_base_us = now_us;
+    portEXIT_CRITICAL(&s_clock_lock);
+
+    if (first) {
+        app_clock_t c;
+        if (svc_clock_get_local(&c)) {
+            ESP_LOGI(TAG, "Clock synced from S3: %02u:%02u:%02u %02u/%02u/%04u (UTC+7)",
+                     (unsigned)c.hour, (unsigned)c.min, (unsigned)c.sec,
+                     (unsigned)c.day, (unsigned)c.month, (unsigned)c.year);
+        }
+    }
+}
+
+bool svc_clock_get_local(app_clock_t *out)
+{
+    if (out == NULL) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+
+    bool synced = false;
+    uint32_t base_utc = 0;
+    int64_t base_us = 0;
+    portENTER_CRITICAL(&s_clock_lock);
+    synced = s_clock_synced;
+    base_utc = s_clock_base_utc;
+    base_us = s_clock_base_us;
+    portEXIT_CRITICAL(&s_clock_lock);
+
+    if (!synced) {
+        return false;
+    }
+
+    int64_t elapsed_s = (esp_timer_get_time() - base_us) / 1000000LL;
+    if (elapsed_s < 0) {
+        elapsed_s = 0;
+    }
+    time_t local_sec = (time_t)base_utc + (time_t)elapsed_s + (time_t)CLOCK_TZ_OFFSET_SEC;
+    struct tm tm_buf;
+    if (gmtime_r(&local_sec, &tm_buf) == NULL) {
+        return false;
+    }
+
+    out->synced = true;
+    out->year   = (uint16_t)(tm_buf.tm_year + 1900);
+    out->month  = (uint8_t)(tm_buf.tm_mon + 1);
+    out->day    = (uint8_t)tm_buf.tm_mday;
+    out->hour   = (uint8_t)tm_buf.tm_hour;
+    out->min    = (uint8_t)tm_buf.tm_min;
+    out->sec    = (uint8_t)tm_buf.tm_sec;
+    return true;
 }
 
 void svc_buzzer_stop(void)

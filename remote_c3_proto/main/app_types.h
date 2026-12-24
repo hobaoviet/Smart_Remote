@@ -24,6 +24,11 @@ typedef enum {
     SCR_AC_KEYS,            /* 16 */
     SCR_SETTINGS,           /* 17 */
     SCR_BLE_LIST,           /* 18 */
+    SCR_SCENES,             /* 19: 1-touch BLE+IR macros */
+    SCR_CLOCK_TIMER,        /* 20: Timer & Alarm menu */
+    SCR_TIMER_EDIT,         /* 21: Countdown HH:MM:SS picker */
+    SCR_ALARM_EDIT,         /* 22: Alarm HH:MM:SS picker */
+    SCR_ALARM_HIST,         /* 23: Saved alarm history list */
     SCR_COUNT
 } screen_id_t;
 
@@ -159,6 +164,30 @@ typedef struct {
     int8_t rssi_pct;        /* 0..100 */
     bool supported;         /* true for Smart-Air-S3, false for Hub stub */
 } ble_dev_t;
+
+typedef struct {
+    bool synced;
+    uint16_t year;
+    uint8_t month;          /* 1..12 */
+    uint8_t day;            /* 1..31 */
+    uint8_t hour;           /* 0..23 (local UTC+7) */
+    uint8_t min;            /* 0..59 */
+    uint8_t sec;            /* 0..59 */
+} app_clock_t;
+
+#define MAX_ALARM_HISTORY   5
+
+typedef struct {
+    uint8_t hour;           /* 0..23 */
+    uint8_t min;            /* 0..59 */
+    uint8_t sec;            /* 0..59 */
+    uint8_t reserved;
+} alarm_entry_t;
+
+typedef struct {
+    uint8_t count;          /* 0..MAX_ALARM_HISTORY */
+    alarm_entry_t items[MAX_ALARM_HISTORY];
+} alarm_hist_t;
 
 /* ================= App Settings ================= */
 typedef enum {

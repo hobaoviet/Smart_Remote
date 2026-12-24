@@ -75,9 +75,50 @@ static int64_t s_tx_flash_until_us = 0;
 static esp_timer_handle_t s_ui_anim_timer = NULL;
 
 /* Generic list cursor state per navigation context */
-static int s_menu_sel = 0;
+static int s_menu_sel = 0, s_menu_top = 0;
 static int s_air_sel = 0, s_air_top = 0;
 static int s_ota_sel = 0, s_ota_top = 0;
+static int s_scene_sel = 0;
+static int s_timer_sel = 0;
+
+/* Countdown timer & RTC alarm state */
+typedef enum {
+    TMR_ACT_BEEP = 0,
+    TMR_ACT_OFF_AIR,
+    TMR_ACT_OFF_AC,
+    TMR_ACT_OFF_ALL,
+    TMR_ACT_COUNT
+} tmr_action_t;
+
+static const char *const k_tmr_act_names[TMR_ACT_COUNT] = {
+    "Bao coi", "Tat Air", "Tat AC", "Tat het"
+};
+static uint8_t s_tmr_h = 0;
+static uint8_t s_tmr_m = 0;
+static uint8_t s_tmr_s = 10;            /* Default 00:00:10 for quick test */
+static uint32_t s_tmr_set_s = 10;       /* Last configured total seconds */
+static uint32_t s_tmr_rem_s = 10;       /* Remaining seconds while running */
+static bool s_tmr_running = false;
+static int s_tmr_field = 0;             /* 0=Gio, 1=Phut, 2=Giay, 3=Het gio */
+static tmr_action_t s_tmr_action = TMR_ACT_BEEP;
+
+static bool s_alarm_on = false;
+static bool s_alarm_dirty = false;
+static bool s_alarm_inited_from_clk = false;
+static uint8_t s_alarm_hour = 7;
+static uint8_t s_alarm_min = 0;
+static uint8_t s_alarm_sec = 0;
+static int s_alarm_field = 0;           /* 0=Gio, 1=Phut, 2=Giay */
+static int32_t s_alarm_last_fired_key = -1;
+
+static int s_alarm_hist_sel = 0;
+static int s_alarm_hist_top = 0;
+static screen_id_t s_alarm_hist_return = SCR_CLOCK_TIMER;
+
+/* Active buzzer/OLED ringing state (stopped by pressing any key) */
+static bool s_ringing = false;
+static uint8_t s_ring_left_s = 0;
+static char s_ring_msg[26] = "";
 static int s_ir_list_sel = 0, s_ir_list_top = 0;
 static int s_ir_dev_sel = 0;
 static int s_learn_sel = 0, s_learn_top = 0;
@@ -242,30 +283,78 @@ static void splash_on_key(key_id_t key, key_gesture_t gest)
 
 static void splash_render(void)
 {
-    /* Left: 40x40 UTE logo | Right: crisp 5x8 text (NO bottom hint!) */
+    /* Left: 40x40 UTE logo | Right: branding + live RTC clock synced from S3 (NO bottom hint!) */
     gfx_draw_bitmap(2, 12, LOGO_UTE_W, LOGO_UTE_H, &k_logo_ute[0][0]);
-    gfx_draw_str(48, 17, "HCM-UTE", true);
-    gfx_hline(48, 28, 76, true);
-    gfx_draw_str(48, 33, "SmartRemote", true);
-    gfx_draw_str(48, 45, "V2.0", true);
+    gfx_draw_str(48, 6, "HCM-UTE", true);
+    gfx_hline(48, 16, 76, true);
+    gfx_draw_str(48, 20, "SmartRemote", true);
+
+    app_clock_t clk;
+    char line[24];
+    if (svc_clock_get_local(&clk)) {
+        snprintf(line, sizeof(line), "%02u:%02u:%02u",
+                 (unsigned)(clk.hour % 24U), (unsigned)(clk.min % 60U), (unsigned)(clk.sec % 60U));
+        gfx_draw_str(48, 34, line, true);
+
+        if (s_tmr_running) {
+            if (s_tmr_rem_s >= 3600U) {
+                snprintf(line, sizeof(line), "T %02u:%02uh%s",
+                         (unsigned)((s_tmr_rem_s / 3600U) % 100U),
+                         (unsigned)((s_tmr_rem_s % 3600U) / 60U),
+                         s_alarm_on ? " A" : "");
+            } else {
+                snprintf(line, sizeof(line), "T %02u:%02u%s",
+                         (unsigned)((s_tmr_rem_s / 60U) % 60U),
+                         (unsigned)(s_tmr_rem_s % 60U),
+                         s_alarm_on ? " A" : "");
+            }
+        } else {
+            snprintf(line, sizeof(line), "%02u/%02u/%02u%s",
+                     (unsigned)(clk.day % 100U), (unsigned)(clk.month % 100U),
+                     (unsigned)(clk.year % 100U),
+                     s_alarm_on ? " A" : "");
+        }
+        gfx_draw_str(48, 47, line, true);
+    } else {
+        gfx_draw_str(48, 34, "--:--:--", true);
+        if (s_tmr_running) {
+            if (s_tmr_rem_s >= 3600U) {
+                snprintf(line, sizeof(line), "T %02u:%02uh",
+                         (unsigned)((s_tmr_rem_s / 3600U) % 100U),
+                         (unsigned)((s_tmr_rem_s % 3600U) / 60U));
+            } else {
+                snprintf(line, sizeof(line), "T %02u:%02u",
+                         (unsigned)((s_tmr_rem_s / 60U) % 60U),
+                         (unsigned)(s_tmr_rem_s % 60U));
+            }
+            gfx_draw_str(48, 47, line, true);
+        } else {
+            gfx_draw_str(48, 47, "V2.0", true);
+        }
+    }
 }
 
 /* ================= 2. SCR_MENU ================= */
-static const char *const k_menu_items[4] = {
+#define MENU_ITEM_COUNT 6
+static const char *const k_menu_items[MENU_ITEM_COUNT] = {
     "1. Smart-Air",
     "2. Thiet bi IR",
-    "3. Smart-Hub [Khoa]",
-    "4. Cai dat",
+    "3. Kich ban",
+    "4. Hen gio & BT",
+    "5. Smart-Hub [Khoa]",
+    "6. Cai dat",
 };
 
 static void menu_on_key(key_id_t key, key_gesture_t gest)
 {
     (void)gest;
     if (key == KEY_UP) {
-        s_menu_sel = (s_menu_sel + 3) % 4;
+        s_menu_sel = (s_menu_sel + MENU_ITEM_COUNT - 1) % MENU_ITEM_COUNT;
+        keep_in_view(s_menu_sel, &s_menu_top, 4, MENU_ITEM_COUNT);
         svc_buzzer_beep(BEEP_KEY);
     } else if (key == KEY_DOWN) {
-        s_menu_sel = (s_menu_sel + 1) % 4;
+        s_menu_sel = (s_menu_sel + 1) % MENU_ITEM_COUNT;
+        keep_in_view(s_menu_sel, &s_menu_top, 4, MENU_ITEM_COUNT);
         svc_buzzer_beep(BEEP_KEY);
     } else if (key == KEY_OK) {
         if (s_menu_sel == 0) {
@@ -275,9 +364,15 @@ static void menu_on_key(key_id_t key, key_gesture_t gest)
             svc_buzzer_beep(BEEP_OK);
             goto_screen(SCR_IR_LIST);
         } else if (s_menu_sel == 2) {
+            svc_buzzer_beep(BEEP_OK);
+            goto_screen(SCR_SCENES);
+        } else if (s_menu_sel == 3) {
+            svc_buzzer_beep(BEEP_OK);
+            goto_screen(SCR_CLOCK_TIMER);
+        } else if (s_menu_sel == 4) {
             svc_buzzer_beep(BEEP_ERR);
             show_toast("[!] Dang phat trien");
-        } else if (s_menu_sel == 3) {
+        } else if (s_menu_sel == 5) {
             svc_buzzer_beep(BEEP_OK);
             goto_screen(SCR_SETTINGS);
         }
@@ -291,9 +386,14 @@ static void menu_render(void)
 {
     gfx_draw_sys_topbar("MENU", svc_battery_get_pct(),
                         svc_ble_is_connected(), svc_ble_get_rssi_pct());
-    for (int i = 0; i < 4; i++) {
-        draw_list_row(12 + i * 13, 12, k_menu_items[i], NULL, i == s_menu_sel, false);
+    for (int r = 0; r < 4; r++) {
+        int idx = s_menu_top + r;
+        if (idx >= MENU_ITEM_COUNT) {
+            break;
+        }
+        draw_list_row(12 + r * 13, 12, k_menu_items[idx], NULL, idx == s_menu_sel, true);
     }
+    gfx_draw_scrollbar(12, 52, MENU_ITEM_COUNT, 4, s_menu_top);
 }
 
 /* ================= 3. SCR_SMART_AIR ================= */
@@ -1580,26 +1680,623 @@ static void ble_list_render(void)
     gfx_draw_scrollbar(12, 52, total, 4, s_ble_top);
 }
 
-/* ================= Const Flash Dispatch Table (18 Screens) ================= */
+/* ================= 19. SCR_SCENES (1-Touch BLE + IR Macros) ================= */
+#define SCENE_COUNT 4
+typedef struct {
+    const char *name;
+    const char *tag;
+    bool all_same;
+    bool relay[3];
+    bool ac_power;
+    uint8_t ac_temp;
+    ac_mode_t ac_mode;
+    ac_fan_t ac_fan;
+    bool ac_swing;
+} scene_def_t;
+
+static const scene_def_t k_scenes[SCENE_COUNT] = {
+    {
+        .name = "1. Di ngu",     .tag = "27C",
+        .all_same = false,       .relay = { false, true, true },
+        .ac_power = true,        .ac_temp = 27, .ac_mode = AC_MODE_COOL,
+        .ac_fan = AC_FAN_LOW,    .ac_swing = false,
+    },
+    {
+        .name = "2. Lam mat",    .tag = "22C",
+        .all_same = false,       .relay = { true, true, false },
+        .ac_power = true,        .ac_temp = 22, .ac_mode = AC_MODE_COOL,
+        .ac_fan = AC_FAN_HIGH,   .ac_swing = true,
+    },
+    {
+        .name = "3. Ra ngoai",   .tag = "OFF",
+        .all_same = true,        .relay = { false, false, false },
+        .ac_power = false,       .ac_temp = 25, .ac_mode = AC_MODE_COOL,
+        .ac_fan = AC_FAN_AUTO,   .ac_swing = false,
+    },
+    {
+        .name = "4. Ve nha",     .tag = "25C",
+        .all_same = true,        .relay = { true, true, true },
+        .ac_power = true,        .ac_temp = 25, .ac_mode = AC_MODE_COOL,
+        .ac_fan = AC_FAN_AUTO,   .ac_swing = true,
+    },
+};
+
+static void run_scene(int idx)
+{
+    if (idx < 0 || idx >= SCENE_COUNT) {
+        return;
+    }
+    const scene_def_t *sc = &k_scenes[idx];
+
+    /* 1. BLE Smart-Air relays (only send changed channels to keep BLE snappy) */
+    bool ble_ok = svc_ble_is_connected();
+    if (ble_ok) {
+        if (sc->all_same) {
+            svc_air_set_all_relays(sc->relay[0]);
+        } else {
+            air_state_t cur;
+            svc_air_get_state(&cur);
+            for (uint8_t i = 0; i < 3; i++) {
+                if (cur.relay[i] != sc->relay[i]) {
+                    svc_air_set_relay(i, sc->relay[i]);
+                }
+            }
+        }
+    }
+
+    /* 2. IR Air Conditioner state (preserve user's selected AC brand) */
+    ac_state_t ac;
+    svc_ir_get_ac_state(&ac);
+    ac.power_on = sc->ac_power;
+    if (sc->ac_power) {
+        ac.temp_c = sc->ac_temp;
+        ac.mode = sc->ac_mode;
+        ac.fan = sc->ac_fan;
+        ac.swing_on = sc->ac_swing;
+    }
+    svc_ir_send_ac_state(&ac);
+    trigger_tx_flash();
+    svc_buzzer_beep(BEEP_LEARN_OK);
+
+    char msg[26];
+    snprintf(msg, sizeof(msg), "%s%s", sc->name + 3, ble_ok ? " (OK)" : " (IR)");
+    show_toast(msg);
+}
+
+static void scenes_on_key(key_id_t key, key_gesture_t gest)
+{
+    (void)gest;
+    if (key == KEY_UP) {
+        s_scene_sel = (s_scene_sel + SCENE_COUNT - 1) % SCENE_COUNT;
+        svc_buzzer_beep(BEEP_KEY);
+    } else if (key == KEY_DOWN) {
+        s_scene_sel = (s_scene_sel + 1) % SCENE_COUNT;
+        svc_buzzer_beep(BEEP_KEY);
+    } else if (key == KEY_OK) {
+        run_scene(s_scene_sel);
+    } else if (key == KEY_BACK) {
+        svc_buzzer_beep(BEEP_KEY);
+        goto_screen(SCR_MENU);
+    }
+}
+
+static void scenes_render(void)
+{
+    gfx_draw_ir_topbar("KICH BAN", svc_ble_is_connected() ? "BLE+IR" : "IR",
+                       false, is_tx_flashing());
+    for (int i = 0; i < SCENE_COUNT; i++) {
+        draw_list_row(12 + i * 13, 12, k_scenes[i].name, k_scenes[i].tag,
+                      i == s_scene_sel, false);
+    }
+}
+
+/* ================= 20. SCR_CLOCK_TIMER (Timer & Alarm Menu) ================= */
+static uint32_t tmr_configured_total_s(void)
+{
+    return (uint32_t)s_tmr_h * 3600U + (uint32_t)s_tmr_m * 60U + (uint32_t)s_tmr_s;
+}
+
+static void tmr_unpack_to_hms(uint32_t total_s)
+{
+    if (total_s > 86399U) {
+        total_s = 86399U;
+    }
+    s_tmr_h = (uint8_t)(total_s / 3600U);
+    s_tmr_m = (uint8_t)((total_s % 3600U) / 60U);
+    s_tmr_s = (uint8_t)(total_s % 60U);
+}
+
+static void draw_hms_boxes(uint8_t h, uint8_t m, uint8_t s, int active_field)
+{
+    static const int k_bx[3] = { 11, 49, 87 };
+    static const char *const k_lbl[3] = { "Gio", "Phut", "Giay" };
+    const uint8_t vals[3] = { (uint8_t)(h % 24U), (uint8_t)(m % 60U), (uint8_t)(s % 60U) };
+
+    for (int i = 0; i < 3; i++) {
+        int bx = k_bx[i];
+        int cx = bx + 15;
+        bool sel = (i == active_field);
+
+        if (sel) {
+            /* Up caret */
+            gfx_set_px(cx, 14, true);
+            gfx_hline(cx - 1, 15, 3, true);
+            gfx_hline(cx - 2, 16, 5, true);
+
+            gfx_fill_rect(bx, 18, 30, 16, true);
+
+            /* Down caret */
+            gfx_hline(cx - 2, 35, 5, true);
+            gfx_hline(cx - 1, 36, 3, true);
+            gfx_set_px(cx, 37, true);
+        } else {
+            gfx_rect(bx, 18, 30, 16, true);
+        }
+
+        char num[4];
+        snprintf(num, sizeof(num), "%02u", (unsigned)vals[i]);
+        gfx_draw_str_center(cx, 22, num, !sel);
+        gfx_draw_str_center(cx, 39, k_lbl[i], true);
+    }
+
+    /* Colon separators between HH : MM : SS */
+    gfx_draw_str(43, 22, ":", true);
+    gfx_draw_str(81, 22, ":", true);
+}
+
+static void start_ringing(const char *msg, uint8_t seconds)
+{
+    s_ringing = true;
+    s_ring_left_s = seconds;
+    strlcpy(s_ring_msg, msg, sizeof(s_ring_msg));
+    s_idle_s = 0;
+    if (!s_display_on) {
+        s_display_on = true;
+        display_sh1106_set_power(true);
+    }
+    svc_buzzer_beep(BEEP_ERR);
+    show_toast(s_ring_msg);
+}
+
+static void execute_timer_action(void)
+{
+    if (s_tmr_action == TMR_ACT_OFF_AIR || s_tmr_action == TMR_ACT_OFF_ALL) {
+        if (svc_ble_is_connected()) {
+            svc_air_set_all_relays(false);
+        }
+    }
+    if (s_tmr_action == TMR_ACT_OFF_AC || s_tmr_action == TMR_ACT_OFF_ALL) {
+        ac_state_t ac;
+        svc_ir_get_ac_state(&ac);
+        ac.power_on = false;
+        svc_ir_send_ac_state(&ac);
+        trigger_tx_flash();
+    }
+}
+
+static void clock_timer_on_key(key_id_t key, key_gesture_t gest)
+{
+    (void)gest;
+    if (key == KEY_BACK) {
+        svc_buzzer_beep(BEEP_KEY);
+        goto_screen(SCR_MENU);
+    } else if (key == KEY_UP) {
+        s_timer_sel = (s_timer_sel + 2) % 3;
+        svc_buzzer_beep(BEEP_KEY);
+    } else if (key == KEY_DOWN) {
+        s_timer_sel = (s_timer_sel + 1) % 3;
+        svc_buzzer_beep(BEEP_KEY);
+    } else if (key == KEY_OK) {
+        svc_buzzer_beep(BEEP_OK);
+        if (s_timer_sel == 0) {
+            goto_screen(SCR_TIMER_EDIT);
+        } else if (s_timer_sel == 1) {
+            goto_screen(SCR_ALARM_EDIT);
+        } else {
+            s_alarm_hist_return = SCR_CLOCK_TIMER;
+            s_alarm_hist_sel = 0;
+            s_alarm_hist_top = 0;
+            goto_screen(SCR_ALARM_HIST);
+        }
+    }
+}
+
+static void clock_timer_render(void)
+{
+    app_clock_t clk;
+    char clk_tag[10] = "--:--";
+    if (svc_clock_get_local(&clk)) {
+        snprintf(clk_tag, sizeof(clk_tag), "%02u:%02u",
+                 (unsigned)(clk.hour % 24U), (unsigned)(clk.min % 60U));
+    }
+    gfx_draw_ir_topbar("HEN GIO", clk_tag, s_ringing, is_tx_flashing());
+
+    char right[16];
+    if (s_tmr_running) {
+        if (s_tmr_rem_s >= 3600U) {
+            snprintf(right, sizeof(right), "%02u:%02uh*",
+                     (unsigned)((s_tmr_rem_s / 3600U) % 100U),
+                     (unsigned)((s_tmr_rem_s % 3600U) / 60U));
+        } else {
+            snprintf(right, sizeof(right), "%02u:%02u*",
+                     (unsigned)((s_tmr_rem_s / 60U) % 60U),
+                     (unsigned)(s_tmr_rem_s % 60U));
+        }
+    } else {
+        strlcpy(right, "Tat", sizeof(right));
+    }
+    draw_list_row(12, 12, "1. Dem nguoc", right, s_timer_sel == 0, false);
+
+    if (s_alarm_on) {
+        snprintf(right, sizeof(right), "%02u:%02u*",
+                 (unsigned)(s_alarm_hour % 24U), (unsigned)(s_alarm_min % 60U));
+    } else {
+        strlcpy(right, "Tat", sizeof(right));
+    }
+    draw_list_row(25, 12, "2. Bao thuc", right, s_timer_sel == 1, false);
+
+    alarm_hist_t hist;
+    svc_alarm_hist_load(&hist);
+    snprintf(right, sizeof(right), "(%u/%u)",
+             (unsigned)(hist.count % 10U), (unsigned)MAX_ALARM_HISTORY);
+    draw_list_row(38, 12, "3. Lich su BT", right, s_timer_sel == 2, false);
+}
+
+/* ================= 21. SCR_TIMER_EDIT (Countdown HH:MM:SS) ================= */
+static void timer_edit_on_key(key_id_t key, key_gesture_t gest)
+{
+    (void)gest;
+    if (key == KEY_BACK) {
+        svc_buzzer_beep(BEEP_KEY);
+        goto_screen(SCR_CLOCK_TIMER);
+        return;
+    }
+
+    if (key == KEY_OK) {
+        if (!s_tmr_running) {
+            uint32_t total = tmr_configured_total_s();
+            if (total == 0) {
+                svc_buzzer_beep(BEEP_ERR);
+                show_toast("[!] Nhap thoi gian");
+            } else {
+                s_tmr_rem_s = total;
+                if (s_tmr_set_s == 0) {
+                    s_tmr_set_s = total;
+                }
+                s_tmr_running = true;
+                svc_buzzer_beep(BEEP_OK);
+                show_toast("Bat dau dem nguoc");
+            }
+        } else {
+            s_tmr_running = false;
+            tmr_unpack_to_hms(s_tmr_rem_s);
+            svc_buzzer_beep(BEEP_KEY);
+            show_toast("Tam dung");
+        }
+        return;
+    }
+
+    if (key == KEY_REPEAT) {
+        s_tmr_running = false;
+        uint32_t cur = tmr_configured_total_s();
+        if (s_tmr_set_s > 0 && cur != s_tmr_set_s) {
+            tmr_unpack_to_hms(s_tmr_set_s);
+            s_tmr_rem_s = s_tmr_set_s;
+        } else {
+            s_tmr_h = 0;
+            s_tmr_m = 0;
+            s_tmr_s = 0;
+            s_tmr_rem_s = 0;
+            s_tmr_set_s = 0;
+        }
+        svc_buzzer_beep(BEEP_KEY);
+        show_toast("Da dat lai");
+        return;
+    }
+
+    if (key == KEY_LEFT) {
+        s_tmr_field = (s_tmr_field + 3) % 4;
+        svc_buzzer_beep(BEEP_KEY);
+        return;
+    }
+    if (key == KEY_RIGHT) {
+        s_tmr_field = (s_tmr_field + 1) % 4;
+        svc_buzzer_beep(BEEP_KEY);
+        return;
+    }
+
+    if (key == KEY_UP || key == KEY_DOWN) {
+        if (s_tmr_running) {
+            svc_buzzer_beep(BEEP_ERR);
+            show_toast("Nhan OK de tam dung");
+            return;
+        }
+        bool up = (key == KEY_UP);
+        if (s_tmr_field == 0) {
+            s_tmr_h = (uint8_t)((s_tmr_h + (up ? 1U : 23U)) % 24U);
+        } else if (s_tmr_field == 1) {
+            s_tmr_m = (uint8_t)((s_tmr_m + (up ? 1U : 59U)) % 60U);
+        } else if (s_tmr_field == 2) {
+            s_tmr_s = (uint8_t)((s_tmr_s + (up ? 1U : 59U)) % 60U);
+        } else {
+            int delta = up ? 1 : (TMR_ACT_COUNT - 1);
+            s_tmr_action = (tmr_action_t)((s_tmr_action + delta) % TMR_ACT_COUNT);
+        }
+        if (s_tmr_field < 3) {
+            s_tmr_rem_s = tmr_configured_total_s();
+            s_tmr_set_s = s_tmr_rem_s;
+        }
+        svc_buzzer_beep(BEEP_KEY);
+    }
+}
+
+static void timer_edit_render(void)
+{
+    gfx_draw_ir_topbar("DEM NGUOC", s_tmr_running ? "RUN" : "STOP",
+                       s_tmr_running, is_tx_flashing());
+
+    uint8_t dh = s_tmr_h;
+    uint8_t dm = s_tmr_m;
+    uint8_t ds = s_tmr_s;
+    if (s_tmr_running) {
+        dh = (uint8_t)((s_tmr_rem_s / 3600U) % 24U);
+        dm = (uint8_t)((s_tmr_rem_s % 3600U) / 60U);
+        ds = (uint8_t)(s_tmr_rem_s % 60U);
+    }
+    int active_box = (!s_tmr_running && s_tmr_field < 3) ? s_tmr_field : -1;
+    draw_hms_boxes(dh, dm, ds, active_box);
+
+    bool act_sel = (!s_tmr_running && s_tmr_field == 3);
+    char act_right[16];
+    snprintf(act_right, sizeof(act_right), act_sel ? "<%s>" : "%s",
+             k_tmr_act_names[s_tmr_action]);
+    draw_list_row(50, 12, "Het gio", act_right, act_sel, false);
+}
+
+/* ================= 22. SCR_ALARM_EDIT (Alarm HH:MM:SS) ================= */
+static void alarm_edit_on_enter(void)
+{
+    app_clock_t clk;
+    if (!s_alarm_inited_from_clk && svc_clock_get_local(&clk)) {
+        uint16_t total_m = (uint16_t)((clk.hour * 60U + clk.min + 1U) % 1440U);
+        s_alarm_hour = (uint8_t)(total_m / 60U);
+        s_alarm_min  = (uint8_t)(total_m % 60U);
+        s_alarm_sec  = 0;
+        s_alarm_inited_from_clk = true;
+    }
+}
+
+static void alarm_edit_on_key(key_id_t key, key_gesture_t gest)
+{
+    (void)gest;
+    if (key == KEY_BACK) {
+        svc_buzzer_beep(BEEP_KEY);
+        goto_screen(SCR_CLOCK_TIMER);
+        return;
+    }
+
+    if (key == KEY_LEFT) {
+        s_alarm_field = (s_alarm_field + 2) % 3;
+        svc_buzzer_beep(BEEP_KEY);
+    } else if (key == KEY_RIGHT) {
+        s_alarm_field = (s_alarm_field + 1) % 3;
+        svc_buzzer_beep(BEEP_KEY);
+    } else if (key == KEY_UP || key == KEY_DOWN) {
+        bool up = (key == KEY_UP);
+        if (s_alarm_field == 0) {
+            s_alarm_hour = (uint8_t)((s_alarm_hour + (up ? 1U : 23U)) % 24U);
+        } else if (s_alarm_field == 1) {
+            s_alarm_min = (uint8_t)((s_alarm_min + (up ? 1U : 59U)) % 60U);
+        } else {
+            s_alarm_sec = (uint8_t)((s_alarm_sec + (up ? 1U : 59U)) % 60U);
+        }
+        s_alarm_inited_from_clk = true;
+        s_alarm_last_fired_key = -1;
+        if (s_alarm_on) {
+            s_alarm_dirty = true;
+        }
+        svc_buzzer_beep(BEEP_KEY);
+    } else if (key == KEY_OK) {
+        if (!s_alarm_on || s_alarm_dirty) {
+            app_clock_t clk;
+            if (!svc_clock_get_local(&clk)) {
+                svc_buzzer_beep(BEEP_ERR);
+                show_toast("[!] Cho dong bo gio");
+                return;
+            }
+            s_alarm_on = true;
+            s_alarm_dirty = false;
+            s_alarm_last_fired_key = -1;
+            svc_alarm_hist_add(s_alarm_hour, s_alarm_min, s_alarm_sec);
+            svc_buzzer_beep(BEEP_OK);
+            char msg[28];
+            snprintf(msg, sizeof(msg), "Bat BT %02u:%02u:%02u",
+                     (unsigned)(s_alarm_hour % 24U),
+                     (unsigned)(s_alarm_min % 60U),
+                     (unsigned)(s_alarm_sec % 60U));
+            show_toast(msg);
+        } else {
+            s_alarm_on = false;
+            s_alarm_dirty = false;
+            s_alarm_last_fired_key = -1;
+            svc_buzzer_beep(BEEP_OK);
+            show_toast("Da tat bao thuc");
+        }
+    } else if (key == KEY_REPEAT) {
+        s_alarm_hist_return = SCR_ALARM_EDIT;
+        s_alarm_hist_sel = 0;
+        s_alarm_hist_top = 0;
+        svc_buzzer_beep(BEEP_OK);
+        goto_screen(SCR_ALARM_HIST);
+    }
+}
+
+static void alarm_edit_render(void)
+{
+    app_clock_t clk;
+    char clk_tag[10] = "--:--";
+    if (svc_clock_get_local(&clk)) {
+        snprintf(clk_tag, sizeof(clk_tag), "%02u:%02u",
+                 (unsigned)(clk.hour % 24U), (unsigned)(clk.min % 60U));
+    }
+    gfx_draw_ir_topbar("BAO THUC", clk_tag, s_ringing, is_tx_flashing());
+
+    draw_hms_boxes(s_alarm_hour, s_alarm_min, s_alarm_sec, s_alarm_field);
+
+    if (s_alarm_on && !s_alarm_dirty) {
+        gfx_fill_rect(12, 50, 104, 12, true);
+        gfx_draw_str_center(GFX_WIDTH / 2, 52, "Trang thai: BAT", false);
+    } else if (s_alarm_on && s_alarm_dirty) {
+        gfx_rect(12, 50, 104, 12, true);
+        gfx_draw_str_center(GFX_WIDTH / 2, 52, "Nhan OK de luu", true);
+    } else {
+        gfx_rect(12, 50, 104, 12, true);
+        gfx_draw_str_center(GFX_WIDTH / 2, 52, "Trang thai: TAT", true);
+    }
+}
+
+/* ================= 23. SCR_ALARM_HIST (Saved Alarm History) ================= */
+static void alarm_hist_on_key(key_id_t key, key_gesture_t gest)
+{
+    (void)gest;
+    if (key == KEY_BACK) {
+        svc_buzzer_beep(BEEP_KEY);
+        goto_screen(s_alarm_hist_return);
+        return;
+    }
+
+    alarm_hist_t hist;
+    svc_alarm_hist_load(&hist);
+    int total = hist.count;
+    if (total == 0) {
+        if (key == KEY_OK || key == KEY_REPEAT) {
+            svc_buzzer_beep(BEEP_ERR);
+            show_toast("Chua co lich su");
+        }
+        return;
+    }
+    if (s_alarm_hist_sel >= total) {
+        s_alarm_hist_sel = total - 1;
+    }
+
+    if (key == KEY_UP) {
+        s_alarm_hist_sel = (s_alarm_hist_sel + total - 1) % total;
+        keep_in_view(s_alarm_hist_sel, &s_alarm_hist_top, 4, total);
+        svc_buzzer_beep(BEEP_KEY);
+    } else if (key == KEY_DOWN) {
+        s_alarm_hist_sel = (s_alarm_hist_sel + 1) % total;
+        keep_in_view(s_alarm_hist_sel, &s_alarm_hist_top, 4, total);
+        svc_buzzer_beep(BEEP_KEY);
+    } else if (key == KEY_OK) {
+        const alarm_entry_t *e = &hist.items[s_alarm_hist_sel];
+        s_alarm_hour = e->hour;
+        s_alarm_min  = e->min;
+        s_alarm_sec  = e->sec;
+        s_alarm_inited_from_clk = true;
+        s_alarm_last_fired_key = -1;
+        s_alarm_dirty = false;
+
+        app_clock_t clk;
+        if (svc_clock_get_local(&clk)) {
+            s_alarm_on = true;
+            svc_alarm_hist_add(s_alarm_hour, s_alarm_min, s_alarm_sec);
+            svc_buzzer_beep(BEEP_OK);
+            char msg[28];
+            snprintf(msg, sizeof(msg), "Bat BT %02u:%02u:%02u",
+                     (unsigned)(s_alarm_hour % 24U),
+                     (unsigned)(s_alarm_min % 60U),
+                     (unsigned)(s_alarm_sec % 60U));
+            show_toast(msg);
+        } else {
+            s_alarm_on = false;
+            svc_buzzer_beep(BEEP_ERR);
+            show_toast("[!] Cho dong bo gio");
+        }
+        goto_screen(SCR_ALARM_EDIT);
+    } else if (key == KEY_REPEAT) {
+        svc_alarm_hist_delete((uint8_t)s_alarm_hist_sel);
+        svc_alarm_hist_load(&hist);
+        if (s_alarm_hist_sel >= hist.count && hist.count > 0) {
+            s_alarm_hist_sel = hist.count - 1;
+        }
+        if (hist.count == 0) {
+            s_alarm_hist_sel = 0;
+            s_alarm_hist_top = 0;
+        } else {
+            keep_in_view(s_alarm_hist_sel, &s_alarm_hist_top, 4, hist.count);
+        }
+        svc_buzzer_beep(BEEP_OK);
+        show_toast("Da xoa lich su");
+    }
+}
+
+static void alarm_hist_render(void)
+{
+    alarm_hist_t hist;
+    svc_alarm_hist_load(&hist);
+    char tag[8];
+    snprintf(tag, sizeof(tag), "%u/%u",
+             (unsigned)(hist.count % 10U), (unsigned)MAX_ALARM_HISTORY);
+    gfx_draw_ir_topbar("LICH SU BT", tag, false, is_tx_flashing());
+
+    if (hist.count == 0) {
+        gfx_draw_str_center(GFX_WIDTH / 2, 32, "Chua co lich su", true);
+        return;
+    }
+
+    int total = hist.count;
+    if (s_alarm_hist_sel >= total) {
+        s_alarm_hist_sel = total - 1;
+    }
+    keep_in_view(s_alarm_hist_sel, &s_alarm_hist_top, 4, total);
+
+    for (int r = 0; r < 4; r++) {
+        int idx = s_alarm_hist_top + r;
+        if (idx >= total) {
+            break;
+        }
+        const alarm_entry_t *e = &hist.items[idx];
+        char label[24];
+        snprintf(label, sizeof(label), "%u. %02u:%02u:%02u",
+                 (unsigned)((idx + 1) % 10),
+                 (unsigned)(e->hour % 24U),
+                 (unsigned)(e->min % 60U),
+                 (unsigned)(e->sec % 60U));
+        bool is_active = s_alarm_on && !s_alarm_dirty &&
+                         e->hour == s_alarm_hour &&
+                         e->min  == s_alarm_min &&
+                         e->sec  == s_alarm_sec;
+        draw_list_row(12 + r * 13, 12, label, is_active ? "[ON]" : NULL,
+                      idx == s_alarm_hist_sel, total > 4);
+    }
+    gfx_draw_scrollbar(12, 52, total, 4, s_alarm_hist_top);
+}
+
+/* ================= Const Flash Dispatch Table (23 Screens) ================= */
 static const screen_ops_t k_screens[SCR_COUNT] = {
-    [SCR_SPLASH]        = { NULL,             splash_on_key,        NULL,              splash_render        },
-    [SCR_MENU]          = { NULL,             menu_on_key,          NULL,              menu_render          },
-    [SCR_SMART_AIR]     = { NULL,             air_on_key,           NULL,              air_render           },
-    [SCR_AIR_SENSOR]    = { NULL,             air_sensor_on_key,    NULL,              air_sensor_render    },
-    [SCR_AIR_OTA]       = { air_ota_on_enter, air_ota_on_key,       NULL,              air_ota_render       },
-    [SCR_IR_LIST]       = { NULL,             ir_list_on_key,       NULL,              ir_list_render       },
-    [SCR_IR_DEV]        = { NULL,             ir_dev_on_key,        NULL,              ir_dev_render        },
-    [SCR_IR_LEARN_LIST] = { NULL,             ir_learn_list_on_key, NULL,              ir_learn_list_render },
-    [SCR_KB]            = { NULL,             kb_on_key,            NULL,              kb_render            },
-    [SCR_IR_BIND_KEY]   = { NULL,             ir_bind_on_key,       NULL,              ir_bind_render       },
-    [SCR_IR_CAP]        = { ir_cap_on_enter,  ir_cap_on_key,        ir_cap_on_event,   ir_cap_render        },
-    [SCR_IR_EDIT]       = { NULL,             ir_edit_on_key,       NULL,              ir_edit_render       },
-    [SCR_CONFIRM]       = { NULL,             confirm_on_key,       NULL,              confirm_render       },
-    [SCR_IR_CTRL]       = { NULL,             ir_ctrl_on_key,       NULL,              ir_ctrl_render       },
-    [SCR_AC_CTRL]       = { NULL,             ac_ctrl_on_key,       NULL,              ac_ctrl_render       },
-    [SCR_AC_KEYS]       = { NULL,             ac_keys_on_key,       NULL,              ac_keys_render       },
-    [SCR_SETTINGS]      = { NULL,             settings_on_key,      NULL,              settings_render      },
-    [SCR_BLE_LIST]      = { NULL,             ble_list_on_key,      ble_list_on_event, ble_list_render      },
+    [SCR_SPLASH]        = { NULL,                splash_on_key,        NULL,              splash_render        },
+    [SCR_MENU]          = { NULL,                menu_on_key,          NULL,              menu_render          },
+    [SCR_SMART_AIR]     = { NULL,                air_on_key,           NULL,              air_render           },
+    [SCR_AIR_SENSOR]    = { NULL,                air_sensor_on_key,    NULL,              air_sensor_render    },
+    [SCR_AIR_OTA]       = { air_ota_on_enter,    air_ota_on_key,       NULL,              air_ota_render       },
+    [SCR_IR_LIST]       = { NULL,                ir_list_on_key,       NULL,              ir_list_render       },
+    [SCR_IR_DEV]        = { NULL,                ir_dev_on_key,        NULL,              ir_dev_render        },
+    [SCR_IR_LEARN_LIST] = { NULL,                ir_learn_list_on_key, NULL,              ir_learn_list_render },
+    [SCR_KB]            = { NULL,                kb_on_key,            NULL,              kb_render            },
+    [SCR_IR_BIND_KEY]   = { NULL,                ir_bind_on_key,       NULL,              ir_bind_render       },
+    [SCR_IR_CAP]        = { ir_cap_on_enter,     ir_cap_on_key,        ir_cap_on_event,   ir_cap_render        },
+    [SCR_IR_EDIT]       = { NULL,                ir_edit_on_key,       NULL,              ir_edit_render       },
+    [SCR_CONFIRM]       = { NULL,                confirm_on_key,       NULL,              confirm_render       },
+    [SCR_IR_CTRL]       = { NULL,                ir_ctrl_on_key,       NULL,              ir_ctrl_render       },
+    [SCR_AC_CTRL]       = { NULL,                ac_ctrl_on_key,       NULL,              ac_ctrl_render       },
+    [SCR_AC_KEYS]       = { NULL,                ac_keys_on_key,       NULL,              ac_keys_render       },
+    [SCR_SETTINGS]      = { NULL,                settings_on_key,      NULL,              settings_render      },
+    [SCR_BLE_LIST]      = { NULL,                ble_list_on_key,      ble_list_on_event, ble_list_render      },
+    [SCR_SCENES]        = { NULL,                scenes_on_key,        NULL,              scenes_render        },
+    [SCR_CLOCK_TIMER]   = { NULL,                clock_timer_on_key,   NULL,              clock_timer_render   },
+    [SCR_TIMER_EDIT]    = { NULL,                timer_edit_on_key,    NULL,              timer_edit_render    },
+    [SCR_ALARM_EDIT]    = { alarm_edit_on_enter, alarm_edit_on_key,    NULL,              alarm_edit_render    },
+    [SCR_ALARM_HIST]    = { NULL,                alarm_hist_on_key,    NULL,              alarm_hist_render    },
 };
 
 /* ================= Public API ================= */
@@ -1618,7 +2315,7 @@ void ui_manager_init(void)
     s_idle_s = 0;
 
     render_current();
-    ESP_LOGI(TAG, "UI manager initialized (18 screens, const Flash table)");
+    ESP_LOGI(TAG, "UI manager initialized (%d screens, const Flash table)", (int)SCR_COUNT);
 }
 
 void ui_manager_handle_event(const app_event_t *evt)
@@ -1629,6 +2326,19 @@ void ui_manager_handle_event(const app_event_t *evt)
 
     if (evt->type == EVT_KEY) {
         s_idle_s = 0;
+        if (s_ringing) {
+            /* Any key dismisses active alarm/timer alert cleanly */
+            s_ringing = false;
+            s_ring_left_s = 0;
+            if (!s_display_on) {
+                s_display_on = true;
+                display_sh1106_set_power(true);
+            }
+            svc_buzzer_beep(BEEP_OK);
+            show_toast("Da tat chuong");
+            render_current();
+            return;
+        }
         if (!s_display_on) {
             /* Wake OLED and SWALLOW the first wake key */
             s_display_on = true;
@@ -1673,8 +2383,56 @@ void ui_manager_handle_event(const app_event_t *evt)
     }
 
     if (evt->type == EVT_TICK_1S) {
+        /* 1. Countdown timer tick (runs globally regardless of active screen) */
+        if (s_tmr_running) {
+            if (s_tmr_rem_s > 0) {
+                s_tmr_rem_s--;
+            }
+            if (s_tmr_rem_s == 0) {
+                s_tmr_running = false;
+                tmr_unpack_to_hms(s_tmr_set_s);
+                execute_timer_action();
+                char msg[28];
+                snprintf(msg, sizeof(msg), "[!] Het gio (%s)", k_tmr_act_names[s_tmr_action]);
+                start_ringing(msg, 15);
+            }
+        }
+
+        /* 2. RTC Alarm check (exact HH:MM:SS match, 1s tolerance window) */
+        if (s_alarm_on) {
+            app_clock_t clk;
+            if (svc_clock_get_local(&clk) &&
+                clk.hour == s_alarm_hour && clk.min == s_alarm_min &&
+                clk.sec >= s_alarm_sec && clk.sec <= (uint8_t)(s_alarm_sec + 1U)) {
+                int32_t day_sec_key = ((int32_t)clk.day << 17) |
+                                      ((int32_t)clk.hour << 12) |
+                                      ((int32_t)clk.min << 6) |
+                                      (int32_t)s_alarm_sec;
+                if (day_sec_key != s_alarm_last_fired_key) {
+                    s_alarm_last_fired_key = day_sec_key;
+                    char msg[28];
+                    snprintf(msg, sizeof(msg), "[!] BT %02u:%02u:%02u",
+                             (unsigned)(s_alarm_hour % 24U),
+                             (unsigned)(s_alarm_min % 60U),
+                             (unsigned)(s_alarm_sec % 60U));
+                    start_ringing(msg, 20);
+                }
+            }
+        }
+
+        /* 3. Active alarm/timer buzzer repeat */
+        if (s_ringing) {
+            if (s_ring_left_s > 0) {
+                s_ring_left_s--;
+                svc_buzzer_beep(BEEP_ERR);
+                show_toast(s_ring_msg);
+            } else {
+                s_ringing = false;
+            }
+        }
+
         uint32_t limit = k_timeout_secs[s_settings.screen_timeout];
-        bool keep_awake = (s_screen == SCR_IR_CAP);
+        bool keep_awake = (s_screen == SCR_IR_CAP) || s_ringing;
         if (s_screen == SCR_AIR_OTA) {
             air_ota_info_t ota;
             svc_air_get_ota_info(&ota);

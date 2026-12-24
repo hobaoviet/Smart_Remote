@@ -54,7 +54,10 @@ typedef struct __attribute__((packed)) {
     uint16_t no2_x100;
     uint8_t valid_mask;
     uint8_t reserved[3];
+    uint32_t unix_ts;
 } ble_telemetry_pkt_t;
+
+#define BLE_TELEMETRY_V1_LEN    12
 
 typedef struct __attribute__((packed)) {
     char cur_ver[OTA_VER_STR_LEN];
@@ -299,6 +302,10 @@ static void apply_telemetry_pkt(const ble_telemetry_pkt_t *pkt)
     }
     portEXIT_CRITICAL(&s_lock);
 
+    if ((pkt->valid_mask & 0x08U) && pkt->unix_ts >= 1700000000U) {
+        svc_clock_set_unix_utc(pkt->unix_ts);
+    }
+
     ESP_LOGI(TAG, "TELEMETRY: T=%.1fC H=%.1f%% CO=%u NO2=%u (valid=0x%02X)",
              s_air.temp_c, s_air.hum_pct, (unsigned)s_air.co_ppm,
              (unsigned)s_air.gas_ppm, (unsigned)pkt->valid_mask);
@@ -381,10 +388,12 @@ static int on_read_cb(uint16_t conn_handle,
         } else if (s_ota_val_handle != 0) {
             ble_gattc_read(conn_handle, s_ota_val_handle, on_read_cb, NULL);
         }
-    } else if (attr->handle == s_tel_val_handle && len == sizeof(ble_telemetry_pkt_t)) {
+    } else if (attr->handle == s_tel_val_handle &&
+               (len == BLE_TELEMETRY_V1_LEN || len == sizeof(ble_telemetry_pkt_t))) {
         ble_telemetry_pkt_t pkt;
+        memset(&pkt, 0, sizeof(pkt));
         uint16_t copied = 0;
-        if (ble_hs_mbuf_to_flat(attr->om, &pkt, sizeof(pkt), &copied) == 0 && copied == sizeof(pkt)) {
+        if (ble_hs_mbuf_to_flat(attr->om, &pkt, len, &copied) == 0 && copied == len) {
             apply_telemetry_pkt(&pkt);
         }
         /* Chain OTA_INFO read */
@@ -763,11 +772,14 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
                 apply_state_pkt(&pkt);
             }
         } else if (event->notify_rx.attr_handle == s_tel_val_handle &&
-                   OS_MBUF_PKTLEN(event->notify_rx.om) == sizeof(ble_telemetry_pkt_t)) {
+                   (OS_MBUF_PKTLEN(event->notify_rx.om) == BLE_TELEMETRY_V1_LEN ||
+                    OS_MBUF_PKTLEN(event->notify_rx.om) == sizeof(ble_telemetry_pkt_t))) {
+            uint16_t pkt_len = OS_MBUF_PKTLEN(event->notify_rx.om);
             ble_telemetry_pkt_t pkt;
+            memset(&pkt, 0, sizeof(pkt));
             uint16_t copied = 0;
-            if (ble_hs_mbuf_to_flat(event->notify_rx.om, &pkt, sizeof(pkt), &copied) == 0 &&
-                copied == sizeof(pkt)) {
+            if (ble_hs_mbuf_to_flat(event->notify_rx.om, &pkt, pkt_len, &copied) == 0 &&
+                copied == pkt_len) {
                 apply_telemetry_pkt(&pkt);
             }
         } else if (event->notify_rx.attr_handle == s_ota_val_handle &&

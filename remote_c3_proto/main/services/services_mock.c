@@ -637,6 +637,31 @@ void svc_settings_save_deferred(const app_settings_t *st)
                  s_settings.buzzer_on, (int)s_settings.screen_timeout);
     }
 }
+
+static alarm_hist_t s_mock_alarm_hist = { .count = 0 };
+
+void svc_alarm_hist_load(alarm_hist_t *out)
+{
+    if (out != NULL) *out = s_mock_alarm_hist;
+}
+
+void svc_alarm_hist_add(uint8_t hour, uint8_t min, uint8_t sec)
+{
+    if (s_mock_alarm_hist.count < MAX_ALARM_HISTORY) {
+        s_mock_alarm_hist.items[s_mock_alarm_hist.count++] =
+            (alarm_entry_t){ .hour = hour, .min = min, .sec = sec };
+    }
+}
+
+void svc_alarm_hist_delete(uint8_t idx)
+{
+    if (idx < s_mock_alarm_hist.count) {
+        for (uint8_t i = idx; i + 1U < s_mock_alarm_hist.count; i++) {
+            s_mock_alarm_hist.items[i] = s_mock_alarm_hist.items[i + 1U];
+        }
+        s_mock_alarm_hist.count--;
+    }
+}
 #endif /* !CONFIG_REMOTE_ENABLE_IR_NVS_REAL */
 
 #endif /* CONFIG_REMOTE_USE_MOCK_SERVICES */

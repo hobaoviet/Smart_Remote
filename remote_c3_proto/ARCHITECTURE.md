@@ -29,7 +29,7 @@ remote_c3_proto/
     ├── Kconfig.projbuild          # Cờ bật/tắt từng service thật hoặc mock fallback
     ├── CMakeLists.txt
     ├── board_config.h             # Nguồn duy nhất GPIO, I2C, SH1106, timing
-    ├── app_types.h                # Enum/struct cho 18 màn, 9 phím, AC, IR, BLE, settings
+    ├── app_types.h                # Enum/struct cho 23 màn, 9 phím, AC, IR, BLE, clock, alarm, settings
     ├── app_events.h               # app_event_t union + g_app_evt_queue + app_post_event()
     ├── app_services.h             # Interface thuần C (KHÔNG lộ RMT/NimBLE/NVS cho UI)
     ├── main.c                     # Init NVS, queue, svc_init(), task_ui, task_input
@@ -37,18 +37,18 @@ remote_c3_proto/
     │   ├── keypad_matrix.h
     │   └── keypad_matrix.c        # task_input: quét 3×3 active-low, debounce 25 ms, long 600 ms
     ├── services/
-    │   ├── hw_misc.h/.c           # svc_init(), 1 Hz system tick, GPIO10 buzzer, BAT_ADC hook
-    │   ├── nvs_store.h/.c         # Namespace "sr_v2": settings, ir_meta, ac_st (deferred 500 ms), w<id> blobs
+    │   ├── hw_misc.h/.c           # svc_init(), 1 Hz tick, GPIO10 buzzer, đồng hồ UTC+7 (đồng bộ S3), BAT_ADC hook
+    │   ├── nvs_store.h/.c         # Namespace "sr_v2": settings, ir_meta, ac_st (deferred 500 ms), al_hist (5 mốc BT), w<id> blobs
     │   ├── ir_service.h/.c        # task_ir: sở hữu độc quyền RMT v5 TX/RX + buffer tĩnh 512 symbols
     │   ├── ir_ac_encoder.h/.c     # Bộ mã hóa AC table-driven 4 hãng (DAIKIN, PANASONIC, GREE, LG)
-    │   ├── ble_service.h/.c       # NimBLE Central kết nối Smart-Air-S3 (3 relay + telemetry realtime)
+    │   ├── ble_service.h/.c       # NimBLE Central kết nối Smart-Air-S3 (3 relay + telemetry/RTC + OTA 2 chiều)
     │   └── services_mock.c        # Mock fallback tùy chọn (chỉ biên dịch khi CONFIG_REMOTE_USE_MOCK_SERVICES=y)
     └── ui/
         ├── display_sh1106.h/.c    # Adapter SH1106 + LVGL 8.4 indexed 1-bit canvas
         ├── ui_gfx.h/.c            # 1-bit framebuffer 128×64 (1024 B SRAM), font 5×8 rõ nét
         ├── font_5x8.h             # Font ASCII 0x20..0x7E (const Flash)
         ├── logo_ute.h             # Logo HCM-UTE 40×40 1-bit (const Flash)
-        └── ui_manager.h/.c        # Đủ 18 màn, bảng k_screens[] const trong Flash, sleep/wake
+        └── ui_manager.h/.c        # Đủ 23 màn, bảng k_screens[] const trong Flash, sleep/wake, timer/alarm toàn cục
 ```
 
 ## 3. Ranh giới luồng & an toàn tài nguyên
@@ -73,10 +73,15 @@ remote_c3_proto/
    - 4 GATT Characteristics dưới Service `a7e10100-...`:
      - `a7e10101` (`CTRL_CMD`, Write/WriteNoRsp): relay, sync, `0x05` tải danh sách OTA, `0x06` kích OTA, `0x07` xác nhận kết quả OTA.
      - `a7e10102` (`STATE_SYNC`, Read | Notify): trạng thái 3 relay + mode.
-     - `a7e10103` (`TELEMETRY`, Read | Notify): nhiệt độ, độ ẩm, CO, NO2.
+     - `a7e10103` (`TELEMETRY`, Read | Notify, `16 byte`): nhiệt độ, độ ẩm, CO, NO2 và `unix_ts` (4 byte từ DS3231/SNTP của S3, cờ `valid_mask |= 0x08`, tương thích ngược gói v1 `12 byte`).
      - `a7e10104` (`OTA_INFO`, Read | Notify, `88 byte`): phiên bản S3 đang chạy, danh sách tối đa 6 bản `.bin` từ server, tiến độ `0–100%`, và kết quả `SUCCESS`/`FAILED` xác thực sau khi S3 reboot.
    - Giữ `CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y` + `CONFIG_BT_NIMBLE_GATT_SERVER=y` do NimBLE v5.4 bảo vệ `BLE_ATT_OP_NOTIFY_REQ` dưới `MYNEWT_VAL(BLE_GATTS)`.
    - Đồng bộ 3 chiều realtime với hệ thống `aiot-edge` (ESP32-S3 + Fastify/EMQX + Flutter App).
+4. **Kịch bản 1 chạm, Đồng hồ màn hình chờ & Hẹn giờ/Báo thức (`ui_manager.c` + `hw_misc.c` + `nvs_store.c`)**:
+   - **Đồng hồ chờ (`SCR_SPLASH`)**: đồng bộ `unix_ts` từ S3 qua BLE sang giờ UTC+7, tự chạy tiếp bằng `esp_timer` kể cả khi tạm mất BLE; hiển thị `HH:MM:SS` và `DD/MM/YY` (hoặc trạng thái đếm ngược/báo thức).
+   - **Kịch bản 1 chạm (`SCR_SCENES`)**: 4 kịch bản (`Di ngu`, `Lam mat`, `Ra ngoai`, `Ve nha`) điều khiển đồng thời 3 relay BLE Smart-Air + phát IR điều hòa theo hãng đang chọn.
+   - **Hẹn giờ đếm ngược (`SCR_TIMER_EDIT`) & Báo thức (`SCR_ALARM_EDIT`)**: bộ chọn 3 ô `HH : MM : SS` (`LEFT`/`RIGHT` chuyển ô, `UP`/`DOWN` tăng/giảm, `OK` kích hoạt), chạy ngầm toàn cục kể cả khi OLED tắt; đếm ngược hỗ trợ hành động khi hết giờ (`Bao coi` / `Tat Air` / `Tat AC` / `Tat het`).
+   - **Lịch sử báo thức (`SCR_ALARM_HIST`)**: tự lưu tối đa 5 mốc `HH:MM:SS` gần nhất vào NVS (`al_hist`), loại trùng và xếp mới nhất lên đầu để chọn lại nhanh mà không cần cài lại.
 
 ## 5. Cờ Kconfig & mở rộng tiếp theo
 - Mặc định release (`sdkconfig.defaults`):

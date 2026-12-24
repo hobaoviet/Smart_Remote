@@ -14,6 +14,8 @@
 void svc_init(void);
 void svc_buzzer_beep(beep_type_t type);
 int8_t svc_battery_get_pct(void);   /* Returns -1 when battery not attached */
+void svc_clock_set_unix_utc(uint32_t unix_utc);
+bool svc_clock_get_local(app_clock_t *out);
 
 /* BLE (single connection model) */
 bool svc_ble_is_connected(void);
@@ -59,3 +61,8 @@ void svc_ir_cycle_ac_proto(int8_t delta);
 /* Settings persistence (deferred write to protect Flash) */
 void svc_settings_load(app_settings_t *out);
 void svc_settings_save_deferred(const app_settings_t *st);
+
+/* Alarm history persistence (most-recent-first, max MAX_ALARM_HISTORY) */
+void svc_alarm_hist_load(alarm_hist_t *out);
+void svc_alarm_hist_add(uint8_t hour, uint8_t min, uint8_t sec);
+void svc_alarm_hist_delete(uint8_t idx);
